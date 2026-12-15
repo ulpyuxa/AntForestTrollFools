@@ -11,6 +11,9 @@
 #import <objc/message.h>
 #import "Tool.h"
 
+// 前置声明：真实 UA 读取（定义见 silentlyPrefetchTaskUrl 附近）
+static void refreshRealWebViewUA(void);
+
 @implementation AntForestManager
 
 static AntForestManager *afm = nil;
@@ -919,7 +922,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSUInteger requestToken = ++waterRequestToken;
     waterAwaitingHome = YES;
     waterAwaitingLimit = waterAwaitingTransfer = NO;
-    NSDictionary *body = @{ @"userId": waterCurrentUserId, @"version": @"20241025", @"source": @"chInfo_ch_appcenter__chsub_9patch", @"fromAct": @"TAKE_LOOK", @"configVersionMap": @{ @"wateringBubbleConfig": @"0" }, @"skipWhackMole": @NO, @"activityParam": @{}, @"currentEnergy": @99999999, @"currentVitalityAmount": @8888888 };
+    // fix4: 移除伪造的 currentEnergy/currentVitalityAmount 固定值（明显的客户端指纹），服务端不依赖该字段
+    NSDictionary *body = @{ @"userId": waterCurrentUserId, @"version": @"20241025", @"source": @"chInfo_ch_appcenter__chsub_9patch", @"fromAct": @"TAKE_LOOK", @"configVersionMap": @{ @"wateringBubbleConfig": @"0" }, @"skipWhackMole": @NO, @"activityParam": @{} };
     [self waterSendRPC:@"alipay.antforest.forest.h5.queryFriendHomePage" body:body];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!waterRunning || requestToken != waterRequestToken || !waterAwaitingHome) return;
@@ -1434,12 +1438,46 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
     // 使用 NSRunLoopCommonModes 防止界面交互或真后台模式切换时定时器冻结
     self.autoCollectTimer = [NSTimer timerWithTimeInterval:interval
                                                     target:self
-                                                  selector:@selector(autoCollectBubbles)
+                                                  selector:@selector(backgroundLoopTimerFired)
                                                   userInfo:nil
                                                    repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.autoCollectTimer forMode:NSRunLoopCommonModes];
     [self ensureBackgroundPulseTimer];
     [self.autoCollectTimer fire];
+}
+
+// 后台循环时间段判定：未开启时间段限制 → 始终允许；开启后仅在 [start, end] 内允许（含两端，分钟精度）。
+// 支持跨午夜区间（如 22:00 - 06:00）。start == end 视为全天允许。
+- (BOOL)isWithinBackgroundLoopTimeRange {
+    if (!self.enableBackgroundLoopTimeRange) return YES;
+    NSInteger (^parse)(NSString *, NSInteger) = ^NSInteger(NSString *s, NSInteger fallback) {
+        NSArray *parts = [s componentsSeparatedByString:@":"];
+        if (parts.count < 2) return fallback;
+        NSInteger h = [parts[0] integerValue], m = [parts[1] integerValue];
+        if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+        return h * 60 + m;
+    };
+    NSInteger start = parse(self.backgroundLoopStartTime ?: @"", 0);
+    NSInteger end = parse(self.backgroundLoopEndTime ?: @"", 23 * 60 + 59);
+    if (start == end) return YES;
+    NSDateComponents *c = [[NSCalendar currentCalendar] components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
+    NSInteger now = c.hour * 60 + c.minute;
+    if (start < end) return now >= start && now <= end;
+    return now >= start || now <= end; // 跨午夜
+}
+
+// 后台循环定时器回调：仅在允许的时间段内触发一轮扫描；时段外静默跳过（每天只记一次日志，避免刷屏）
+- (void)backgroundLoopTimerFired {
+    if (![self isWithinBackgroundLoopTimeRange]) {
+        static NSString *sLastSkipLogDay = nil;
+        NSString *today = getCurrentDateString();
+        if (![sLastSkipLogDay isEqualToString:today]) {
+            sLastSkipLogDay = today;
+            [self recordStage:[NSString stringWithFormat:@"后台循环 · 当前不在执行时段（%@ - %@），本轮及后续轮次将静默跳过", self.backgroundLoopStartTime ?: @"00:00", self.backgroundLoopEndTime ?: @"23:59"]];
+        }
+        return;
+    }
+    [self autoCollectBubbles];
 }
 
 -(void)stopAutoCollectTimer {
@@ -2068,7 +2106,8 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
     NSString *randNum=[AntForestManager getNumberRandom:15];
     NSString *callbackId = [NSString stringWithFormat:@"rpc_af_silent_friend_%@.%@", timeStamp, randNum];
-    NSString *arg1=[NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antforest.forest.h5.queryFriendHomePage\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"userId\":\"%@\",\"version\":\"%@\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"fromAct\":\"TAKE_LOOK\",\"configVersionMap\":{\"wateringBubbleConfig\":\"0\"},\"skipWhackMole\":false,\"activityParam\":{},\"currentEnergy\":99999999,\"currentVitalityAmount\":8888888}]},\"callbackId\":\"%@\"}]",friendId,version,callbackId];
+    // fix4: 移除伪造的 currentEnergy/currentVitalityAmount 固定值，避免每日数百次上报异常数值形成指纹
+    NSString *arg1=[NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antforest.forest.h5.queryFriendHomePage\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"userId\":\"%@\",\"version\":\"%@\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"fromAct\":\"TAKE_LOOK\",\"configVersionMap\":{\"wateringBubbleConfig\":\"0\"},\"skipWhackMole\":false,\"activityParam\":{}}]},\"callbackId\":\"%@\"}]",friendId,version,callbackId];
     NSString *arg2 = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?__webview_options__=bc%3D3194732";
     
     if([self jsBridge]) {
@@ -2147,11 +2186,30 @@ static NSMutableDictionary *friendOceanCleanCounts = nil;
 static NSTimeInterval sOceanRiskCooldownUntil = 0;
 static NSTimeInterval sLastOceanSweepTime = 0;
 
+- (id)oceanOnlyBridge {
+    id b = self.oceanBridge;
+    if (!b || b == self.jsBridge) return nil;
+    return b;
+}
+
+- (NSString *)oceanOnlyUrl {
+    return self.oceanH5Url.length ? self.oceanH5Url : @"https://2021003115672468.h5app.alipay.com/www/index.html";
+}
+
 -(void)cleanMyOceanThoroughly {
     if (!isWithinTaskActiveHours()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now < sOceanRiskCooldownUntil) return;
-    if (!self.enableCleanOcean || (!self.jsBridge && !self.oceanBridge)) return;
+    if (!self.enableCleanOcean) return;
+    if (![self oceanOnlyBridge]) {
+        static NSTimeInterval sLastSkipLog = 0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - sLastSkipLog > 1800.0) {
+            sLastSkipLog = now;
+            [self recordStage:@"神奇海洋：未检测到海洋页面，已跳过首页跨业务清理（请手动进入神奇海洋后自动执行）"];
+        }
+        return;
+    }
     myOceanCleanCount = 0;
     [self cleanMyOcean];
 }
@@ -2160,17 +2218,15 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 -(void)cleanMyOcean{
     if (!isWithinTaskActiveHours()) return;
     if (!self.myUserId.length) return;
+    if (![self oceanOnlyBridge]) return;
     self.lastCleanedOceanUserId = self.myUserId;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
     NSString *randNum=[AntForestManager getNumberRandom:15];
     NSString *randNum2=[AntForestManager getNumberRandom:16];
     NSString *callbackId = [NSString stringWithFormat:@"rpc_af_silent_ocean_%@.%@", timeStamp, randNum2];
     NSString *arg1=[NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.cleanOcean\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"cleanedUserId\":\"%@\",\"userId\":\"%@\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\"}],\"appName\":\"antocean\",\"facadeName\":\"InteractController\",\"methodName\":\"cleanOcean\",\"getResponse\":true},\"callbackId\":\"%@\"}]",self.myUserId,self.myUserId,timeStamp,randNum,callbackId];
-    id bridge = self.oceanBridge ?: self.jsBridge;
-    NSString *arg2 = (bridge == self.oceanBridge && self.oceanH5Url.length) ? self.oceanH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://2021003115672468.h5app.alipay.com/www/index.html");
-    if (bridge == self.jsBridge) {
-        arg2 = [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
-    }
+    id bridge = [self oceanOnlyBridge];
+    NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
         [bridge _doFlushMessageQueue:arg1 url:arg2];
     }
@@ -2180,6 +2236,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 -(void)cleanFriendsOcean:(NSString*)uid{
     if (!isWithinTaskActiveHours()) return;
     if (!uid.length) return;
+    if (![self oceanOnlyBridge]) return;
     self.lastCleanedOceanUserId = uid;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
     NSString *randNum=[AntForestManager getNumberRandom:15];
@@ -2188,13 +2245,8 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     NSString *callbackId = [NSString stringWithFormat:@"rpc_af_silent_ocean_%@.%@", timeStamp, randNum2];
     NSString *argPage = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryFriendPage\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"friendUserId\":\"%@\",\"interactFlags\":\"T\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"%@\"}]", uid, timeStamp, randNum, callbackIdPage];
     NSString *arg1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.cleanFriendOcean\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"cleanedUserId\":\"%@\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\"}],\"appName\":\"antocean\",\"facadeName\":\"InteractController\",\"methodName\":\"cleanFriendsOcean\",\"getResponse\":true},\"callbackId\":\"%@\"}]", uid, timeStamp, randNum2, callbackId];
-    id bridge = self.oceanBridge ?: self.jsBridge;
-    NSString *arg2 = [NSString stringWithFormat:@"https://2021003115672468.h5app.alipay.com/www/index.html?fromAct=SAIL_AWAY&userId=%@&interactFlags=&source=ANT_FOREST&__webview_options__=ttb%%3Dauto%%26pd%%3DNO%%26bc%%3D1324950",uid];
-    if (bridge == self.oceanBridge && self.oceanH5Url.length) {
-        arg2 = self.oceanH5Url;
-    } else if (bridge == self.jsBridge) {
-        arg2 = [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
-    }
+    id bridge = [self oceanOnlyBridge];
+    NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
         [bridge _doFlushMessageQueue:argPage url:arg2];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2214,6 +2266,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
         return;
     }
     if (!self.enableCleanOcean) return;
+    if (![self oceanOnlyBridge]) return; // 风控修复：无真实海洋页面 Bridge 时不在森林首页发海洋 RPC
     NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
     if (nowTs < sOceanRiskCooldownUntil) return;
     sLastOceanSweepTime = nowTs;
@@ -2230,11 +2283,8 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     NSString *callbackId = [NSString stringWithFormat:@"rpc_af_silent_ocean_rank_%@.%@", timeStamp, randNum];
     // 对齐 Sesame-GR AntOceanRpcCall.queryUserRanking：获取海洋排行榜与前 20 位好友 canClean 标记（后续批次由 fillUserFlag 分批探测）
     NSString *arg1=[NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryUserRanking\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\"}],\"appName\":\"antocean\",\"getResponse\":true},\"callbackId\":\"%@\"}]", timeStamp, randNum, callbackId];
-    id bridge = self.oceanBridge ?: self.jsBridge;
-    NSString *arg2 = (bridge == self.oceanBridge && self.oceanH5Url.length) ? self.oceanH5Url : @"https://2021003115672468.h5app.alipay.com/www/index.html";
-    if (bridge == self.jsBridge) {
-        arg2 = [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
-    }
+    id bridge = [self oceanOnlyBridge];
+    NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
         [self recordStage:@"请求神奇海洋好友排行榜（检测可清理海域）"];
         [bridge _doFlushMessageQueue:arg1 url:arg2];
@@ -2844,6 +2894,11 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 - (void)registerBridge:(id)bridge withUrl:(NSString *)url {
     if (!bridge) return;
     
+    // 风控修复：任一 H5 Bridge 注册后，延迟读取支付宝 WebView 的真实 UA 并缓存，供后台预取使用
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        refreshRealWebViewUA();
+    });
+
     NSString *effectiveUrl = url.length ? url : [self effectiveUrlForBridge:bridge];
     NSString *lowerUrl = effectiveUrl.lowercaseString;
     
@@ -3186,7 +3241,7 @@ static NSString *sOceanQuizCompletedDate = nil;
 -(void)queryOceanTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoOceanTasks) return;
-    PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = [self oceanOnlyBridge];
     if (!bridge) return;
     initDailyTaskCache();
     
@@ -3199,7 +3254,7 @@ static NSString *sOceanQuizCompletedDate = nil;
     [self notifyActiveH5PageToRefresh];
     
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate date] timeIntervalSince1970]*1000];
-    NSString *urlOcean = self.oceanH5Url ?: [self effectiveUrlForBridge:bridge] ?: [self effectiveUrlForSceneCode:@"ANTOCEAN_TASK"];
+    NSString *urlOcean = [self oceanOnlyUrl];
     
     // 1. ANTOCEAN_TASK (神奇海洋主任务与拼图，权威接口 alipay.antocean.ocean.h5.queryTaskList)
     NSString *randTask = [AntForestManager getNumberRandom:15];
@@ -3247,7 +3302,7 @@ static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
 
 -(void)triggerOceanDailyQuizWithForce:(BOOL)force {
     if (!self.enableAutoOceanTasks || !isWithinTaskActiveHours()) return;
-    PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = [self oceanOnlyBridge];
     if (!bridge) return;
     static NSTimeInterval sLastOceanQuizQueryTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -3262,30 +3317,30 @@ static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
     sOceanQuizGetPending = YES;
     sOceanQuizGetPendingAt = now;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
-    NSString *urlOcean = self.oceanH5Url ?: [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
+    NSString *urlOcean = [self oceanOnlyUrl];
     NSString *argQuizGet = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.reading.game.dada.openDailyAnswer.getQuestion\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"activityId\":\"363\",\"dadaVersion\":\"1.3.0\",\"version\":1}],\"getResponse\":true},\"callbackId\":\"rpc_ocean_quiz_get_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:12]];
     [self safeFlushBridge:bridge message:argQuizGet url:urlOcean];
 }
 
 -(void)triggerOceanSeaAreaDetailQuery {
-    PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = [self oceanOnlyBridge];
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     sLastOceanSeaAreaDetailTime = now;
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *rn = [AntForestManager getNumberRandom:15];
-    NSString *urlOcean = self.oceanH5Url ?: [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
+    NSString *urlOcean = [self oceanOnlyUrl];
     NSString *argDetail = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.querySeaAreaDetailList\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"seaAreaCode\":\"\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetUserId\":\"\",\"uniqueId\":\"%@%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_ocean_seaarea_%@.%@\"}]", ts, rn, ts, rn];
     [self safeFlushBridge:bridge message:argDetail url:urlOcean];
 }
 
 -(void)triggerOceanCombineFish:(NSString *)fishId {
     if (!fishId.length) return;
-    PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = [self oceanOnlyBridge];
     if (!bridge) return;
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
     NSString *rn = [AntForestManager getNumberRandom:15];
-    NSString *urlOcean = self.oceanH5Url ?: [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
+    NSString *urlOcean = [self oceanOnlyUrl];
     NSString *argCombine = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.combineFish\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"fishId\":\"%@\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_ocean_combine_%@.%@\"}]", fishId, ts, rn, ts, rn];
     [self safeFlushBridge:bridge message:argCombine url:urlOcean];
 }
@@ -3294,9 +3349,9 @@ static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
     if (![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *data = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
     if (![data isKindOfClass:NSDictionary.class]) return;
-    PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
+    PSDJsBridge *bridge = [self oceanOnlyBridge];
     if (!bridge) return;
-    NSString *urlOcean = self.oceanH5Url ?: [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
+    NSString *urlOcean = [self oceanOnlyUrl];
     NSString *today = getCurrentDateString();
     
     // A. 神奇海洋自动答题 getQuestion 回包（按载荷字段匹配，兼容 NSNumber/NSString questionId）
@@ -3474,11 +3529,11 @@ static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
             if (bid > 0 && bUid.length) {
                 collectCount++;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(bDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    PSDJsBridge *b = self.oceanBridge ?: self.jsBridge;
+                    PSDJsBridge *b = [self oceanOnlyBridge];
                     if (!b) return;
                     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
                     NSString *rn = [AntForestManager getNumberRandom:15];
-                    NSString *u = (b == self.oceanBridge && self.oceanH5Url.length) ? self.oceanH5Url : ([self effectiveUrlForBridge:b] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
+                    NSString *u = [self oceanOnlyUrl];
                     NSString *argCollectOceanE = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antmember.forest.h5.collectEnergy\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"bubbleIds\":[%lld],\"channel\":\"ocean\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\",\"userId\":\"%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"rpc_ocean_energy_%@.%@\"}]", bid, ts, rn, bUid, ts, rn];
                     [self safeFlushBridge:b message:argCollectOceanE url:u];
                 });
@@ -5303,7 +5358,59 @@ static const NSInteger kMaxVitalityAutoRefreshRounds = 8;
     }
 }
 
-static WKWebView *sSilentTaskWebView = nil;
+// 风控修复：不再硬编码过期的 UA（iOS 16_2 / AP 12.12.16 / WIFI / 393x852）。
+// 从支付宝自身的 Nebula WebView 读取真实 UA（含真实 iOS 版本、支付宝版本、网络类型、屏幕尺寸），
+// 保证插件发出的 H5 请求与原生客户端身份一致，避免同一会话内出现两套互相矛盾的设备指纹。
+static NSString *sRealWebViewUA = nil;
+
+static id firstAvailableWebViewForUA(void) {
+    AntForestManager *mgr = [AntForestManager sharedInstance];
+    NSArray *bridges = @[mgr.jsBridge ?: (id)[NSNull null],
+                         mgr.rewardTaskBridge ?: (id)[NSNull null],
+                         mgr.farmBridge ?: (id)[NSNull null],
+                         mgr.oceanBridge ?: (id)[NSNull null],
+                         mgr.aiFishBridge ?: (id)[NSNull null],
+                         mgr.lotteryBridge ?: (id)[NSNull null],
+                         mgr.monopolyBridge ?: (id)[NSNull null]];
+    for (id b in bridges) {
+        if (b == (id)[NSNull null]) continue;
+        @try {
+            id cv = [b respondsToSelector:@selector(contentView)] ? ((id (*)(id, SEL))objc_msgSend)(b, @selector(contentView)) : nil;
+            if ([cv respondsToSelector:@selector(webView)]) {
+                id wv = ((id (*)(id, SEL))objc_msgSend)(cv, @selector(webView));
+                if (wv) return wv;
+            }
+            if ([b respondsToSelector:@selector(webView)]) {
+                id wv = ((id (*)(id, SEL))objc_msgSend)(b, @selector(webView));
+                if (wv) return wv;
+            }
+        } @catch (NSException *e) {}
+    }
+    return nil;
+}
+
+// 异步刷新真实 UA 缓存：优先读 WKWebView.customUserAgent（Nebula 容器设置的完整 UA），
+// 否则通过 navigator.userAgent 取。必须在主线程调用。
+static void refreshRealWebViewUA(void) {
+    @try {
+        id wv = firstAvailableWebViewForUA();
+        if (!wv) return;
+        if ([wv respondsToSelector:@selector(customUserAgent)]) {
+            NSString *cua = ((NSString *(*)(id, SEL))objc_msgSend)(wv, @selector(customUserAgent));
+            if ([cua isKindOfClass:NSString.class] && [cua containsString:@"AlipayClient/"]) {
+                sRealWebViewUA = [cua copy];
+                return;
+            }
+        }
+        if ([wv respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
+            ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, @selector(evaluateJavaScript:completionHandler:), @"navigator.userAgent", ^(id result, NSError *err) {
+                if ([result isKindOfClass:NSString.class] && [(NSString *)result containsString:@"AlipayClient/"]) {
+                    sRealWebViewUA = [(NSString *)result copy];
+                }
+            });
+        }
+    } @catch (NSException *e) {}
+}
 
 static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
     if (!jumpUrl.length) return;
@@ -5327,29 +5434,33 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
     if ([cleanUrl hasPrefix:@"http://"] || [cleanUrl hasPrefix:@"https://"]) {
         NSURL *reqUrl = [NSURL URLWithString:cleanUrl];
         if (reqUrl) {
+            // 风控修复 1：淘宝/天猫/闲鱼/starlink 等导流外链一律不做后台预取。
+            // 这些页面带有阿里前端风控 JS（sufei），在插件自建的 1x1 隐藏 WKWebView 中加载时
+            // 既没有 Nebula 容器也没有 AlipayJSBridge / 免登 token，必然被判定 FAIL_SYS_ILLEGAL_ACCESS，
+            // 并触发支付宝“访问被拒绝 / 请检查是否使用了代理软件或VPN”风控页，甚至清空淘宝登录态。
+            NSString *lowerClean = cleanUrl.lowercaseString;
+            NSString *lowerJump = jumpUrl.lowercaseString;
+            BOOL isTaobaoOrDaoliu = [lowerClean containsString:@"taobao.com"] || [lowerClean containsString:@"tmall.com"] || [lowerClean containsString:@"goofish.com"] || [lowerClean containsString:@"starlink"] || [lowerClean containsString:@"qiandao"] || [lowerJump containsString:@"taobao"] || [lowerJump containsString:@"starlink"] || [lowerJump containsString:@"tmall"];
+            if (isTaobaoOrDaoliu) {
+                [[AntForestManager sharedInstance] recordStage:@"领奖励：检测到淘宝/导流类外链，已跳过后台预取（避免触发风控）"];
+                return;
+            }
+
+            // 风控修复 2：只对支付宝自有域名做预取，且使用从真实 WebView 读取的 UA；
+            // 未拿到真实 UA 时直接跳过，不再回退到硬编码的过期 UA。
+            NSString *host = reqUrl.host.lowercaseString ?: @"";
+            BOOL isAlipayHost = [host hasSuffix:@".alipay.com"] || [host hasSuffix:@".alipayobjects.com"] || [host hasSuffix:@".antgroup.com"] || [host hasSuffix:@".alipay.net"];
+            if (!isAlipayHost) {
+                return;
+            }
+            NSString *ua = sRealWebViewUA;
+            if (!ua.length) {
+                dispatch_async(dispatch_get_main_queue(), ^{ refreshRealWebViewUA(); });
+                return;
+            }
             NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:reqUrl cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8.0];
-            NSString *ua = @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Nebula AlipayDefined(nt:WIFI,ws:393|759,fx:393|852) AliApp(AP/12.12.16.6000) AlipayClient/12.12.16.6000 Language/zh-Hans";
             [req setValue:ua forHTTPHeaderField:@"User-Agent"];
             [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(__unused NSData *d, __unused NSURLResponse *res, __unused NSError *err){}] resume];
-            
-            // 针对淘宝/导流等需执行前端鉴权的外链，在离屏纯静默微型 WebView 中加载（严禁 pushWindow 弹窗以防唤起外部 App 与绿屏卡死）
-            BOOL isTaobaoOrDaoliu = [cleanUrl containsString:@"taobao.com"] || [cleanUrl containsString:@"starlink"] || [cleanUrl containsString:@"tmall.com"] || [cleanUrl containsString:@"goofish.com"] || [cleanUrl containsString:@"qiandao"] || [jumpUrl containsString:@"taobao"] || [jumpUrl containsString:@"starlink"];
-            if (isTaobaoOrDaoliu) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    @try {
-                        if (!sSilentTaskWebView) {
-                            WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
-                            config.applicationNameForUserAgent = @"Nebula AlipayDefined(nt:WIFI,ws:393|759,fx:393|852) AliApp(AP/12.12.16.6000) AlipayClient/12.12.16.6000 Language/zh-Hans";
-                            sSilentTaskWebView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 1, 1) configuration:config];
-                            sSilentTaskWebView.customUserAgent = ua;
-                            sSilentTaskWebView.alpha = 0.01;
-                            sSilentTaskWebView.hidden = YES;
-                            sSilentTaskWebView.navigationDelegate = [AntForestManager sharedInstance];
-                        }
-                        [sSilentTaskWebView loadRequest:req];
-                    } @catch (NSException *e) {}
-                });
-            }
         }
     }
 }
@@ -10291,7 +10402,7 @@ static const NSUInteger kOceanMaxCleanPerRound = 20;
         if (oceanRunning) [self oceanStopWithReason:@"神奇海洋风控冷却中"];
         return;
     }
-    id bridge = self.oceanBridge ?: self.jsBridge;
+    id bridge = [self oceanOnlyBridge]; // 风控修复：仅用真实海洋页面 Bridge
     if (!self.enableCleanOcean || !bridge) {
         if (oceanRunning) [self oceanStopWithReason:@"任务已停止或桥接不可用"];
         return;
@@ -10361,6 +10472,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
 
 -(void)scanOceanForFriends:(NSArray<NSString *> *)friendIds {
     if (!self.enableCleanOcean || !friendIds.count) return;
+    if (![self oceanOnlyBridge]) return; // 风控修复：无真实海洋页面 Bridge 时不入队、不发好友海域 RPC
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         oceanQueue = [NSMutableArray array];
@@ -11157,7 +11269,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                         myOceanCleanCount++;
                         if (myOceanCleanCount < 8) {
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                if (self.enableCleanOcean && (self.jsBridge || self.oceanBridge)) {
+                                if (self.enableCleanOcean && [self oceanOnlyBridge]) {
                                     [self cleanMyOcean];
                                 }
                             });
@@ -11258,9 +11370,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
                             [extraIds addObject:uid];
                         }
                     }
-                    id bridge = self.oceanBridge ?: self.jsBridge;
+                    id bridge = [self oceanOnlyBridge];
                     if (bridge && extraIds.count) {
-                        NSString *arg2 = (bridge == self.oceanBridge && self.oceanH5Url.length) ? self.oceanH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
+                        NSString *arg2 = [self oceanOnlyUrl];
                         NSUInteger batchIndex = 0;
                         for (NSUInteger start = 0; start < extraIds.count; start += 20) {
                             NSRange r = NSMakeRange(start, MIN(20, extraIds.count - start));
@@ -11271,7 +11383,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                             double delaySec = 1.2 + batchIndex * 1.5;
                             batchIndex++;
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                if (!self.enableCleanOcean || [[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) return;
+                                if (!self.enableCleanOcean || bridge != [self oceanOnlyBridge] || [[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) return;
                                 if ([[NSDate date] timeIntervalSince1970] < sOceanRiskCooldownUntil) return;
                                 NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
                                 NSString *rn = [AntForestManager getNumberRandom:15];
