@@ -1,10 +1,10 @@
 SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
 CLANG := $(shell xcrun --sdk iphoneos --find clang)
 LIPO := $(shell xcrun --sdk iphoneos --find lipo)
-VERSION := v3.3.1-fix1
+VERSION := v3.3.1-fix2
 TARGET := build/AntForestPort-$(VERSION).dylib
 IOS14_TARGET := build/AntForestPort-$(VERSION)-iOS14.dylib
-SOURCES := PortEntry.m antforest/AntForestManager.m antforest/StepSimulator.m antforest/DebugTool/Tool.m antforest/DebugTool/UIView+Toast.m
+SOURCES := PortEntry.m antforest/AntForestManager.m antforest/DebugTool/Tool.m antforest/DebugTool/UIView+Toast.m
 
 .PHONY: all clean test ios14
 
@@ -18,6 +18,7 @@ test:
 	sh tests/check_farm_task_paths.sh
 	sh tests/check_auto_revive_paths.sh
 	sh tests/check_request_fingerprint.sh
+	sh tests/check_safety_stop.sh
 
 $(TARGET): $(SOURCES)
 	@mkdir -p build
