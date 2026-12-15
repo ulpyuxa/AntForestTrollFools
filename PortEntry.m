@@ -5,6 +5,7 @@
 #import <math.h>
 
 #import "antforest/AntForestManager.h"
+#import "antforest/AFJournal.h"
 
 static void (*originalViewDidLoad)(id, SEL);
 static void (*originalViewDidAppear)(id, SEL, BOOL);
@@ -2316,7 +2317,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     title.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIButton *settingsButton = [self topBarButtonWithIcon:@"gearshape.fill" action:@selector(showSettings) accessibilityLabel:@"功能设置"];
-    UIButton *copyButton = [self topBarButtonWithIcon:@"doc.on.doc.fill" action:@selector(copyDiagnosticLogs:) accessibilityLabel:@"复制日志"];
+    UIButton *copyButton = [self topBarButtonWithIcon:@"calendar" action:@selector(openJournal:) accessibilityLabel:@"七天日志、复制与导出"];
     UIButton *clearButton = [self topBarButtonWithIcon:@"trash.fill" action:@selector(clearLogs) accessibilityLabel:@"清空日志"];
 
     UIStackView *stats = [[UIStackView alloc] init];
@@ -2477,11 +2478,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UILabel *versionLabel = [[UILabel alloc] init];
 #if ENABLE_RAIN_CANVAS_PROBE
-    versionLabel.text = @"当前版本：v3.3.1 能量雨画布探针版";
+    versionLabel.text = @"当前版本：v3.3.1-fix3 能量雨画布探针版";
 #elif ENABLE_PROBE_LOGS
-    versionLabel.text = @"当前版本：v3.3.1 能量雨探针版";
+    versionLabel.text = @"当前版本：v3.3.1-fix3 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.3.1 正式版";
+    versionLabel.text = @"当前版本：v3.3.1-fix3 正式版";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
@@ -2563,6 +2564,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [versionLabel.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-4],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onLogUpdated) name:@"LogUpdated" object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(journalClearFailed:) name:@"AFJournalClearFailed" object:nil];
     [self refresh];
 }
 
@@ -2724,13 +2726,14 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 
 - (void)clearLogs {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清理选项" message:@"请选择您需要执行的清理操作：" preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清理选项" message:@"清空会移除最近记录与全部七天归档，不影响每日防重复状态。" preferredStyle:UIAlertControllerStyleActionSheet];
     
     [alert addAction:[UIAlertAction actionWithTitle:@"仅清空运行日志（保留今日/累计克数）" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         AntForestManager *manager = [AntForestManager sharedInstance];
         [manager.logRecord removeAllObjects];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
+        [AFJournal clear];
         [self refresh];
     }]];
     
@@ -2739,6 +2742,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [manager.logRecord removeAllObjects];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
+        [AFJournal clear];
         manager.todayCollectedEnergy = 0;
         manager.totalCollectedEnergy = 0;
         [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:@"todayCollectedEnergy"];
@@ -2756,35 +2760,15 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)copyDiagnosticLogs:(UIButton *)sender {
-    AntForestManager *manager = AntForestManager.sharedInstance;
-    [manager checkAndResetTodayEnergyIfNeeded];
-    NSArray *logs = manager.logRecord.reverseObjectEnumerator.allObjects;
-    NSPredicate *predicate = [NSPredicate predicateWithBlock:^BOOL(NSString *log, __unused NSDictionary *bindings) {
-        return log.length > 0 && ![log containsString:@"[Diag]"] && ![log containsString:@"诊断 ·"];
-    }];
-    NSArray *records = [logs filteredArrayUsingPredicate:predicate];
-    NSString *rewardDesc = manager.enableAutoRewardTasks ? [NSString stringWithFormat:@"开（每日 %@）", manager.rewardTaskStartTime ?: @"07:00"] : @"关";
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志\n导出时间：%@\n配置：自动收取=%@，收取自己=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，蚂蚁庄园=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
-                      getCurrentDateTimeString(), manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", @"手动", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, @"关", (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
-    NSMutableString *fullOutput = [NSMutableString stringWithString:header];
-    if (records.count) {
-        [fullOutput appendString:[records componentsJoinedByString:@"\n\n"]];
-    } else {
-        [fullOutput appendString:@"没有常规收取日志\n"];
-    }
-    
-    NSArray *probes = manager.probeRecords;
-    if (probes.count) {
-        [fullOutput appendFormat:@"\n\n========================================\n📋 全量抓包探针数据（共 %lu 条）\n========================================\n\n", (unsigned long)probes.count];
-        [fullOutput appendString:[probes componentsJoinedByString:@"\n\n"]];
-    }
-    
-    UIPasteboard.generalPasteboard.string = fullOutput;
-    [sender setImage:[UIImage systemImageNamed:@"checkmark"] forState:UIControlStateNormal];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [sender setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
-    });
+- (void)journalClearFailed:(NSNotification *)note {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"归档清理失败" message:@"历史日志可能仍然存在，请稍后再试。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)openJournal:(UIButton *)sender {
+    AntForestManager *m=AntForestManager.sharedInstance;
+    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.1-fix3\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关"];
+    [self presentViewController:[AFJournal viewerWithHeader:header] animated:YES completion:nil];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -3039,6 +3023,7 @@ static void initializeManager(void) {
     manager.friendsName = [unarchiveDataSafe(names, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
     manager.friendsRank = [unarchiveDataSafe(ranks, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
     manager.logRecord = [unarchiveDataSafe(logs, NSArray.class) mutableCopy] ?: [NSMutableArray array];
+    if (logs) [defaults removeObjectForKey:@"logRecord"];
     manager.totalCollectedEnergy = [defaults integerForKey:@"totalCollectedEnergy"];
     if (manager.totalCollectedEnergy > 1000000) {
         manager.totalCollectedEnergy = 0;

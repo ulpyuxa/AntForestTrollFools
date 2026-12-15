@@ -6,6 +6,7 @@
 //
 
 #import "AntForestManager.h"
+#import "AFJournal.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -43,8 +44,9 @@ static BOOL waterAwaitingHome = NO;
 static BOOL waterAwaitingLimit = NO;
 static BOOL waterAwaitingTransfer = NO;
 static NSUInteger waterRequestToken = 0;
-static NSUInteger waterRetryCount = 0;
-static NSUInteger waterTransferRetryCount = 0;
+static NSString *afWaterKey, *afWaterDay, *afWaterCallback, *afWaterOwner;
+static NSInteger afWaterSlot;
+static BOOL afWaterClaimed;
 static const NSTimeInterval kWaterTransferCooldown = 1.5;
 static NSUInteger waterTargetCount = 0;
 static NSUInteger waterSucceededCount = 0;
@@ -341,19 +343,27 @@ static NSString *waterTodayKey(void) {
     return getCurrentDateString();
 }
 
-static NSMutableDictionary<NSString *, NSNumber *> *waterDailyCounts(void) {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *today = waterTodayKey();
-    if (![[defaults stringForKey:@"waterDailyDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"waterDailyDate"];
-        [defaults setObject:@{} forKey:@"waterDailyCounts"];
-    }
-    NSDictionary *saved = [defaults dictionaryForKey:@"waterDailyCounts"] ?: @{};
-    return [saved mutableCopy];
+static NSString *waterScope(void) {
+    return [AFJournal keyForAccount:afWaterOwner target:@"daily-count"];
 }
-
+static NSMutableDictionary<NSString *, NSNumber *> *waterDailyCounts(void) {
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSString *today=waterTodayKey();
+    if (![[defaults stringForKey:@"waterDailyDate"] isEqual:today]) {
+        [defaults setObject:@{} forKey:@"waterDailyCounts"];
+        [defaults setObject:@{} forKey:@"afScopedWaterCounts"];
+        [defaults setObject:today forKey:@"waterDailyDate"];
+    }
+    // Legacy counts have no account key. Treat them as a conservative floor for the upgrade day.
+    NSDictionary *saved=[defaults dictionaryForKey:@"afScopedWaterCounts"][waterScope() ?: @""];
+    return [saved mutableCopy] ?: [[defaults dictionaryForKey:@"waterDailyCounts"] mutableCopy] ?: [NSMutableDictionary dictionary];
+}
 static void saveWaterDailyCounts(NSDictionary *counts) {
-    [NSUserDefaults.standardUserDefaults setObject:counts forKey:@"waterDailyCounts"];
+    NSString *scope=waterScope(); if (!scope.length) return;
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all=[[defaults dictionaryForKey:@"afScopedWaterCounts"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    all[scope]=counts;
+    [defaults setObject:all forKey:@"afScopedWaterCounts"];
 }
 
 static NSString *waterJSONString(id value) {
@@ -883,7 +893,6 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     waterCurrentBizNo = nil;
     waterTargetCount = 0;
     waterSucceededCount = 0;
-    waterRetryCount = 0;
     waterAwaitingHome = waterAwaitingLimit = waterAwaitingTransfer = NO;
     waterRequestToken++;
     [self performSelector:@selector(waterStartNextFriend) withObject:nil afterDelay:kWaterTransferCooldown];
@@ -911,6 +920,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     if (!self.jsBridge) { [self waterStopWithReason:@"H5 Bridge 未连接"]; return; }
     NSString *timestamp = [NSString stringWithFormat:@"%ld", (long)(NSDate.date.timeIntervalSince1970 * 1000)];
     NSString *callback = [NSString stringWithFormat:@"water_%@.%@", timestamp, [AntForestManager getNumberRandom:12]];
+    if ([operation hasSuffix:@".transferEnergy"]) afWaterCallback = callback;
     NSDictionary *data = @{ @"handlerName": @"rpc", @"data": @{ @"operationType": operation, @"headers": @{ @"source": @"chInfo_ch_appcenter__chsub_9patch", @"ags-source": @"chInfo_ch_appcenter__chsub_9patch" }, @"requestData": @[body], @"getResponse": @YES }, @"callbackId": callback };
     NSString *queue = waterJSONString(@[data]);
     if (!queue.length) { [self waterStopWithReason:@"请求编码失败"]; return; }
@@ -927,7 +937,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     [self waterSendRPC:@"alipay.antforest.forest.h5.queryFriendHomePage" body:body];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!waterRunning || requestToken != waterRequestToken || !waterAwaitingHome) return;
-        if (waterRetryCount++ == 0) { [self waterRequestFriendHome]; return; }
+        // Do not replay an unresolved lookup.
         [self waterFinishCurrentFriendWithStatus:@"好友主页回包超时，已跳过"];
     });
 }
@@ -936,16 +946,24 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSUInteger requestToken = ++waterRequestToken;
     waterAwaitingHome = NO;
     waterAwaitingLimit = YES;
-    waterRetryCount = 0;
     [self waterSendRPC:@"alipay.antforest.forest.h5.queryMiscInfo" body:@{ @"queryBizType": @"waterLimit", @"source": @"SELF_HOME", @"targetUserId": waterCurrentUserId, @"version": @"20230501" }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!waterRunning || requestToken != waterRequestToken || !waterAwaitingLimit) return;
-        if (waterRetryCount++ == 0) { [self waterRequestLimit]; return; }
+        // A missing limit response is not permission to submit.
         [self waterFinishCurrentFriendWithStatus:@"浇水限额回包超时，已跳过"];
     });
 }
 
 - (void)waterTransferOnce {
+    if (!waterRunning || !waterAwaitingLimit || [AntForestManager afSafetyPaused]) return;
+    if (![self.myUserId isEqual:afWaterOwner] || ![afWaterDay isEqual:[AFJournal day:0]]) {
+        [self waterStopWithReason:@"账号或日期变更，已停止"]; return;
+    }
+    afWaterKey = [AFJournal keyForAccount:afWaterOwner target:waterCurrentUserId];
+    afWaterSlot = [waterDailyCounts()[waterCurrentUserId] integerValue] + 1;
+    NSString *blockReason = [AFJournal reserve:afWaterKey day:afWaterDay slot:afWaterSlot];
+    if (blockReason) { [self waterFinishCurrentFriendWithStatus:[@"跳过：" stringByAppendingString:blockReason]]; return; }
+    afWaterClaimed = YES; afWaterCallback = nil;
     NSUInteger requestToken = ++waterRequestToken;
     waterAwaitingLimit = NO;
     waterAwaitingTransfer = YES;
@@ -969,14 +987,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     [self waterSendRPC:@"alipay.antmember.forest.h5.transferEnergy" body:body];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!waterRunning || requestToken != waterRequestToken || !waterAwaitingTransfer) return;
-        if (waterTransferRetryCount++ == 0) {
-            waterAwaitingTransfer = NO;
-            waterRetryCount = 0;
-            [self recordStage:@"浇水 · 收取回包超时，重新获取好友凭据后重试"];
-            [self waterRequestFriendHome];
-            return;
-        }
-        [self waterFinishCurrentFriendWithStatus:[NSString stringWithFormat:@"第 %lu 次浇水未确认，已跳过", (unsigned long)(waterSucceededCount + 1)]];
+        [self waterFinishCurrentFriendWithStatus:@"浇水结果未知，待确认，今日不补发"];
     });
 }
 
@@ -990,16 +1001,18 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     if (!remaining) { [self waterFinishCurrentFriendWithStatus:@"今日已浇满 3 次，已跳过"]; return; }
     waterTargetCount = (NSUInteger)remaining;
     waterSucceededCount = 0;
-    waterRetryCount = 0;
-    waterTransferRetryCount = 0;
     [self waterRequestFriendHome];
 }
 
 - (void)startWateringSelectedFriendsWithReason:(NSString *)reason {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self startWateringSelectedFriendsWithReason:reason]; }); return; }
+    if ([AntForestManager afSafetyPaused]) return;
     if (waterRunning) { [self recordStage:@"浇水 · 当前任务仍在执行"]; return; }
     NSArray *friends = [[NSOrderedSet orderedSetWithArray:self.waterFriendIds ?: @[]].array filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *uid, __unused NSDictionary *bindings) { return uid.length > 0; }]];
     if (!friends.count) { [self recordStage:@"浇水 · 未选择好友"]; return; }
     if (!self.jsBridge) { [self recordStage:@"浇水 · H5 Bridge 未连接"]; return; }
+    if (!self.myUserId.length) { [self recordStage:@"浇水 · 身份未确认，跳过"]; return; }
+    afWaterOwner=[self.myUserId copy]; afWaterDay=[AFJournal day:0];
     waterRunning = YES;
     waterQueue = friends;
     waterQueueIndex = 0;
@@ -1030,6 +1043,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 }
 
 - (void)handleWaterResponse:(id)args {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self handleWaterResponse:args]; }); return; }
+    if ([AntForestManager afSafetyPaused]) return;
     if (!waterRunning || ![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *resData = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
     if (![resData isKindOfClass:NSDictionary.class]) return;
@@ -1058,6 +1073,10 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         return;
     }
     if (!waterAwaitingTransfer) return;
+    if (!afWaterClaimed || !afWaterCallback.length || ![afWaterCallback isEqual:(args[@"responseId"] ?: args[@"callbackId"])]) return;
+    if (![afWaterOwner isEqual:self.myUserId] || ![afWaterDay isEqual:[AFJournal day:0]]) {
+        [self waterStopWithReason:@"浇水结果待确认，身份或日期变更"]; return;
+    }
     // 严格排除非 transferEnergy 的并发回包，杜绝将扫描/庄园/海洋回包误判为浇水成功或串号！
     if (resData[@"bubbles"] || resData[@"wateringBubbles"] || resData[@"friendRanking"] || resData[@"totalDatas"] ||
         resData[@"taskInfoList"] || resData[@"antOceanTaskVOList"] || resData[@"subFarmVO"] || resData[@"farmVO"] ||
@@ -1065,9 +1084,18 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         args[@"contactsDicArray"] || (resData[@"resultCode"] == nil && resData[@"success"] == nil)) {
         return;
     }
-    [self recordStage:[NSString stringWithFormat:@"浇水 · 诊断：收取回包 %@", waterResponseSummary(args)]];
-    if (!waterResponseSucceeded(args)) {
-        NSString *code = waterResponseCode(args);
+    afWaterClaimed=NO;
+    NSString *code = waterResponseCode(args);
+    BOOL limited=[code isEqualToString:@"WATERING_TIMES_LIMIT"];
+    BOOL denied=limited || [code isEqualToString:@"WATER_NOT_GET_LOCK"] || [code isEqualToString:@"PARAM_ILLEGAL"];
+    BOOL confirmed=!denied && ![resData[@"success"] isEqual:@NO] && waterResponseSucceeded(args);
+    if (!confirmed && !denied && ![resData[@"success"] isEqual:@NO]) {
+        [self waterFinishCurrentFriendWithStatus:@"浇水结果未知，待确认"]; return;
+    }
+    if (![AFJournal finish:afWaterKey day:afWaterDay slot:afWaterSlot state:confirmed ? @"done" : denied ? @"blocked" : @"failed"]) {
+        [self waterStopWithReason:@"浇水记录写入失败，待确认"]; return;
+    }
+    if (!confirmed) {
         if ([code isEqualToString:@"WATERING_TIMES_LIMIT"]) {
             NSMutableDictionary *counts = waterDailyCounts();
             counts[waterCurrentUserId] = @3;
@@ -1075,26 +1103,11 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
             [self waterFinishCurrentFriendWithStatus:@"服务端确认今日已浇满 3 次，已跳过"];
             return;
         }
-        if ([code isEqualToString:@"WATER_NOT_GET_LOCK"] || [code isEqualToString:@"PARAM_ILLEGAL"]) {
-            waterAwaitingTransfer = NO;
-            waterRequestToken++;
-            if (waterTransferRetryCount++ == 0) {
-                NSTimeInterval delay = [code isEqualToString:@"WATER_NOT_GET_LOCK"] ? 2.0 : kWaterTransferCooldown;
-                [self recordStage:[NSString stringWithFormat:@"浇水 · %@，%.0f 秒后重新获取凭据重试", [code isEqualToString:@"WATER_NOT_GET_LOCK"] ? @"服务端限流" : @"服务端参数异常", delay]];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (waterRunning && !waterAwaitingHome && !waterAwaitingLimit && !waterAwaitingTransfer) [self waterRequestFriendHome];
-                });
-                return;
-            }
-            [self waterFinishCurrentFriendWithStatus:[NSString stringWithFormat:@"第 %lu 次浇水被服务端拒绝（%@），已跳过", (unsigned long)(waterSucceededCount + 1), code]];
-            return;
-        }
         if (waterResponseInsufficient(args)) [self waterStopWithReason:@"能量不足"];
+        else [self waterFinishCurrentFriendWithStatus:@"浇水失败，本轮停止，不自动补发"];
         return;
     }
     waterAwaitingTransfer = NO;
-    waterRetryCount = 0;
-    waterTransferRetryCount = 0;
     waterSucceededCount++;
     NSMutableDictionary *counts = waterDailyCounts();
     counts[waterCurrentUserId] = @([counts[waterCurrentUserId] integerValue] + 1);
@@ -1220,7 +1233,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     } else if ([cleanStage hasPrefix:@"收取 ·"]) {
         cleanStage = [cleanStage substringFromIndex:@"收取 ·".length];
     }
-    if (self.logRecord) [self addLog:[NSString stringWithFormat:@"%@\n%@", getCurrentDateTimeString(), cleanStage]];
+    [self addLog:[NSString stringWithFormat:@"%@\n%@", getCurrentDateTimeString(), cleanStage]];
 }
 
 static NSMutableArray<NSString *> *patrolProbeLogs = nil;
@@ -10781,11 +10794,11 @@ static BOOL oceanPlanLoggedThisRound = NO;
         cleanMessage = [cleanMessage substringFromIndex:@"收取 ·".length];
     }
     
-    //日志持久化
+    [AFJournal append:cleanMessage];
     @try {
         // 保留足够的一轮扫描记录，面板仍只显示最近几条。
         NSMutableArray *arrLog = [[AntForestManager sharedInstance] logRecord];
-        while(arrLog.count > 100) {
+        while (arrLog.count >= 100) {
             [arrLog removeObjectAtIndex:0];
         }
         // 添加日志信息到数组中
@@ -10794,21 +10807,6 @@ static BOOL oceanPlanLoggedThisRound = NO;
         // 发送通知通知更新文本视图
         [[NSNotificationCenter defaultCenter] postNotificationName:@"LogUpdated" object:nil];
         
-        // 异步后台归档落盘，彻底移除主线程 synchronize 强行刷盘导致的 UI 卡顿死锁
-        static dispatch_queue_t logSaveQueue = nil;
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            logSaveQueue = dispatch_queue_create("com.antforest.logsave", DISPATCH_QUEUE_SERIAL);
-        });
-        NSArray *copyLogs = [arrLog copy];
-        dispatch_async(logSaveQueue, ^{
-            @try {
-                NSData *data = [NSKeyedArchiver archivedDataWithRootObject:copyLogs requiringSecureCoding:NO error:nil];
-                if (data) {
-                    [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"logRecord"];
-                }
-            } @catch (NSException *e) {}
-        });
     }
     @catch (NSException *exception) {
         // 捕获异常的代码
