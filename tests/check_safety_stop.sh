@@ -9,4 +9,12 @@ for token in 'setBool:YES forKey:@"afSafetyStop.v1"' 'afSessionStopped = YES;' '
 test "$(grep -Fc '[self afStopForSafety:' "$m")" -ge 2
 grep -Fq '[AntForestManager afConfirmRestart]' "$p"
 awk '/ _doFlushMessageQueue:|objc_msgSend\)\(target, evalSel,|dataTaskWithRequest:|runJavaScript\(|objc_msgSend\)\([[:alnum:]_]+, evalSel,/ && !/if \(!\[AntForestManager afSafetyPaused\]\)/ { print FILENAME,FNR; bad=1 } END { exit bad }' "$m" "$p"
+if grep -F -e 'self.oceanBridge ?: self.jsBridge' -e 'targetBridge = self.jsBridge' -e 'invokeTaobaoH5MtopApi' -e 'h5api.m.taobao.com' -e 'AliApp(TB/' "$m"; then exit 1; fi
+grep -Fq 'bridge != [self oceanOnlyBridge]' "$m"
+grep -Fq 'boolForKey:@"enableAutoGoldenBean"] : NO;' "$p"
+test "$(grep -Fc '[self afCanMonitorOcean]' "$m")" -ge 3
+for key in afOceanMonitor afV2Scratch; do
+    grep -Fq "boolForKey:@\"$key\"" "$m"
+    grep -Fq "setBool:sender.on forKey:@\"$key\"" "$p"
+done
 echo 'Safety source checks passed'
