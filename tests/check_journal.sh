@@ -71,3 +71,30 @@ JS
 else
   echo 'SQL runtime tests skipped (node:sqlite unavailable); journal source checks passed'
 fi
+
+python3 - <<'PY'
+from pathlib import Path
+import sqlite3,subprocess,tempfile,re
+m=Path('antforest/AntForestManager.m').read_text();j=Path('antforest/AFJournal.m').read_text();p=Path('PortEntry.m').read_text()
+assert 'afQueryLotteryFrom:@"页面进入"' in p and '@[@400, @1200, @2500]' not in p
+assert 'now-lastQueryLotteryTime<2.0' in m and 'if (!folded)' in m
+assert m.count('[gDailyFailedTasks addObject:')==1 and 'afWaterMismatch(self.myUserId)' in m
+assert 'BOOL shouldStartLoop = NO;\n        BOOL afDidEnqueue=NO;' in m
+assert 'afTaskDecision(afBound,manual,capped,busy,uncertain)' in m and 'if (afBound && resolvedKey.length' in m
+src=m[m.index('static int afLateConfirmed'):m.index('static NSMutableDictionary *afLateWater')]
+with tempfile.TemporaryDirectory() as tmp:
+ exe=tmp+'/late';subprocess.run(['cc','-x','c','-','-o',exe],input=src+'int main(void){for(int n=0;n<16;n++)if(afLateConfirmed(n&1,n&2,n&4,n&8)!=(n==7))return 1;return 0;}',text=True,check=True);subprocess.run([exe],check=True)
+policy=m[m.index('static int afTaskDecision'):m.index('static void afHold')]
+with tempfile.TemporaryDirectory() as tmp:
+ exe=tmp+'/policy'
+ subprocess.run(['cc','-x','c','-','-o',exe],input=policy+'int main(void){for(int n=0;n<32;n++){int expected=!(n&1)?0:(n&4)?2:(n&2)?1:(n&8)?3:(n&16)?4:0;if(afTaskDecision(n&1,n&2,n&4,n&8,n&16)!=expected)return 1;}return 0;}',text=True,check=True);subprocess.run([exe],check=True)
+print('PASS 32 task binding and failure policy cases')
+db=sqlite3.connect(':memory:')
+def sql(prefix):return next(x.split(chr(34))[0] for x in j.split('sql(@"') if x.startswith(prefix))
+db.execute(sql('CREATE TABLE IF NOT EXISTS events'));db.execute(sql('INSERT INTO events'),('d','0','其他','旧','旧日志'));db.execute(sql('ALTER TABLE events'))
+for i,(t,v) in enumerate([('a','失败'),('b','待确认'),('a','已完成'),('a','已完成'),('c','需手动')]):db.execute(sql('INSERT OR ABORT INTO events'),('d',str(i),'森林寻宝',v,'市集100%',t))
+q=sql('SELECT status,count(*) FROM events WHERE id IN');assert dict(db.execute(q,('d',6)))=={'已完成':1,'待确认':1,'需手动':1};assert dict(db.execute(q,('d',3)))=={'失败':1,'待确认':1}
+assert db.execute('SELECT count(*) FROM events WHERE instr(detail,?)>0',('100%',)).fetchone()[0]==5
+assert db.execute('SELECT detail FROM events WHERE id=1').fetchone()[0]=='旧日志'
+print('PASS late callback 16 cases, migration, snapshots, task dedup and literal search')
+PY

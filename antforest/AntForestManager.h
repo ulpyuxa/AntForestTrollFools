@@ -204,6 +204,7 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)queryVitalityTaskList;
 -(void)queryVitalityTaskListWithForce:(BOOL)force;
 -(void)queryLotteryTaskList;
+- (void)afQueryLotteryFrom:(NSString *)source;
 -(void)queryLotteryTaskListWithForce:(BOOL)force;
 -(void)queryMonopolyTaskList;
 -(void)queryMonopolyTaskListWithForce:(BOOL)force;

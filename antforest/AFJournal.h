@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 @interface AFJournal : NSObject
 + (void)append:(NSString *)message;
++ (void)append:(NSString *)message task:(NSString *)task account:(NSString *)account;
 + (void)clear;
 + (NSString *)day:(NSInteger)offset;
 + (NSString *)keyForAccount:(NSString *)account target:(NSString *)target;

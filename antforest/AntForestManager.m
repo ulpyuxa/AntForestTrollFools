@@ -47,6 +47,19 @@ static NSUInteger waterRequestToken = 0;
 static NSString *afWaterKey, *afWaterDay, *afWaterCallback, *afWaterOwner;
 static NSInteger afWaterSlot;
 static BOOL afWaterClaimed;
+static NSString *afVerifiedLogin, *afVerifiedDay, *afSelfHomeCallback;
+static BOOL afWaitingIdentity;
+static int afLateConfirmed(int sameScope,int success,int goodCode,int conflict) {
+    return sameScope && success && goodCode && !conflict;
+}
+static NSMutableDictionary *afLateWater;
+static NSString *afWaterMismatch(NSString *uid) {
+    if (![afWaterDay isEqual:[AFJournal day:0]]) return @"日期已变更";
+    if (!uid.length || !afWaterOwner.length) return @"账号未初始化";
+    if (![uid isEqual:afWaterOwner]) return @"当前账号与启动账号不同";
+    if (![afVerifiedLogin isEqual:uid] || ![afVerifiedDay isEqual:afWaterDay]) return @"本次登录身份未确认";
+    return nil;
+}
 static const NSTimeInterval kWaterTransferCooldown = 1.5;
 static NSUInteger waterTargetCount = 0;
 static NSUInteger waterSucceededCount = 0;
@@ -1027,9 +1040,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 - (void)waterTransferOnce {
     if (!waterRunning || !waterAwaitingLimit || [AntForestManager afSafetyPaused]) return;
     if (isForestFriendRestricted()) { [self waterStopWithReason:@"冷却中，已停止浇水"]; return; }
-    if (![self.myUserId isEqual:afWaterOwner] || ![afWaterDay isEqual:[AFJournal day:0]]) {
-        [self waterStopWithReason:@"账号或日期变更，已停止"]; return;
-    }
+    NSString *mismatch=afWaterMismatch(self.myUserId);
+    if (mismatch) { [self waterStopWithReason:[mismatch stringByAppendingString:@"，已停止，未提交浇水"]]; return; }
     afWaterKey = [AFJournal keyForAccount:afWaterOwner target:waterCurrentUserId];
     afWaterSlot = [waterDailyCounts()[waterCurrentUserId] integerValue] + 1;
     NSString *blockReason = [AFJournal reserve:afWaterKey day:afWaterDay slot:afWaterSlot];
@@ -1058,7 +1070,12 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     [self waterSendRPC:@"alipay.antmember.forest.h5.transferEnergy" body:body];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!waterRunning || requestToken != waterRequestToken || !waterAwaitingTransfer) return;
-        [self waterFinishCurrentFriendWithStatus:@"浇水结果未知，待确认，今日不补发"];
+        if (afWaterCallback.length && afWaterKey.length && afWaterDay.length && waterCurrentUserId.length && afWaterOwner.length && afWaterClaimed) {
+            if (!afLateWater) afLateWater=[NSMutableDictionary dictionary];
+            if (afLateWater.count>=64) [afLateWater removeObjectForKey:afLateWater.allKeys.firstObject];
+            afLateWater[afWaterCallback]=@[afWaterKey,afWaterDay,@(afWaterSlot),waterCurrentUserId,afWaterOwner];
+        }
+        [self waterFinishCurrentFriendWithStatus:@"浇水回包超时，结果未知，待确认，今日不补发"];
     });
 }
 
@@ -1084,7 +1101,11 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSArray *friends = [[NSOrderedSet orderedSetWithArray:self.waterFriendIds ?: @[]].array filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *uid, __unused NSDictionary *bindings) { return uid.length > 0; }]];
     if (!friends.count) { [self recordStage:@"浇水 · 未选择好友"]; return; }
     if (!self.jsBridge) { [self recordStage:@"浇水 · H5 Bridge 未连接"]; return; }
-    if (!self.myUserId.length) { [self recordStage:@"浇水 · 身份未确认，跳过"]; return; }
+    if (!self.myUserId.length || ![afVerifiedLogin isEqual:self.myUserId] || ![afVerifiedDay isEqual:[AFJournal day:0]]) {
+        [self recordStage:@"浇水：【跳过】等待本次登录身份确认，未提交，不消耗次数"];
+        if (collectAfterLaunchWater) { collectAfterLaunchWater=NO; if (self.enableAutoCollect) [self autoCollectBubbles]; }
+        return;
+    }
     afWaterOwner=[self.myUserId copy]; afWaterDay=[AFJournal day:0];
     waterRunning = YES;
     waterQueue = friends;
@@ -1096,8 +1117,30 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 
 - (void)startLaunchWateringThenCollect {
     BOOL shouldCollect = self.enableAutoCollect;
+    if ([AntForestManager afSafetyPaused] || afWaitingIdentity) return;
     if (waterLaunchAttempted) {
         if (shouldCollect) [self autoCollectBubbles];
+        return;
+    }
+    if (![afVerifiedLogin isEqual:self.myUserId] || ![afVerifiedDay isEqual:[AFJournal day:0]]) {
+        afWaitingIdentity=YES;
+        NSString *expected=[self.myUserId copy];
+        NSString *day=[AFJournal day:0];
+        [self recordStage:@"浇水：【待确认】等待本次登录身份，暂不提交浇水"];
+        if (shouldCollect) [self autoCollectBubbles];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            afWaitingIdentity=NO;
+            if ([AntForestManager afSafetyPaused] || waterLaunchAttempted || !self.enableWaterOnLaunch || waterRunning) return;
+            if (![day isEqual:[AFJournal day:0]] || (expected.length && ![expected isEqual:self.myUserId])) {
+                waterLaunchAttempted=YES;
+                [self recordStage:@"浇水：【停止】等待期间账号或日期变化，本次未提交，请手动检查"]; return;
+            }
+            if (![afVerifiedLogin isEqual:self.myUserId] || ![day isEqual:afVerifiedDay]) {
+                [self recordStage:@"浇水：【跳过】身份确认超时，未提交，不消耗次数"]; return;
+            }
+            waterLaunchAttempted=YES;
+            [self startWateringSelectedFriendsWithReason:@"身份确认后自动浇水"];
+        });
         return;
     }
     waterLaunchAttempted = YES;
@@ -1118,8 +1161,22 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 - (void)handleWaterResponse:(id)args {
     if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self handleWaterResponse:args]; }); return; }
     if ([AntForestManager afSafetyPaused]) return;
-    if (!waterRunning || ![args isKindOfClass:NSDictionary.class]) return;
+    if ((!waterRunning && !afLateWater.count) || ![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *resData = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
+    NSString *rid=args[@"responseId"] ?: args[@"callbackId"];
+    NSArray *late=[rid isKindOfClass:NSString.class] ? afLateWater[rid] : nil;
+    if (late) {
+        if (![late[1] isEqual:[AFJournal day:0]] || ![late[4] isEqual:self.myUserId] || ![late[4] isEqual:afVerifiedLogin] || ![late[4] isEqual:afWaterOwner]) return;
+        if (afLateConfirmed([late[1] isEqual:afVerifiedDay],[resData[@"success"] isEqual:@YES],[resData[@"resultCode"] isEqual:@"SUCCESS"],[args[@"success"] isEqual:@NO] || args[@"error"]!=nil) &&
+            [AFJournal finish:late[0] day:late[1] slot:[late[2] integerValue] state:@"done"]) {
+            NSMutableDictionary *counts=waterDailyCounts();
+            counts[late[3]]=@(MAX([counts[late[3]] integerValue],[late[2] integerValue])); saveWaterDailyCounts(counts);
+            [afLateWater removeObjectForKey:rid];
+            [self recordStage:@"浇水：【成功】原请求迟到回包确认成功，已核对本地次数，未补发"];
+        }
+        return;
+    }
+    if (!waterRunning) return;
     if (![resData isKindOfClass:NSDictionary.class]) return;
     if (waterAwaitingHome) {
         // 严格校验回包是否属于当前正在浇水的目标好友，杜绝并发扫描回包篡改 bizNo 引发串号！
@@ -1147,10 +1204,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     }
     if (!waterAwaitingTransfer) return;
     if (!afWaterClaimed || !afWaterCallback.length || ![afWaterCallback isEqual:(args[@"responseId"] ?: args[@"callbackId"])]) return;
-    if (![afWaterOwner isEqual:self.myUserId] || ![afWaterDay isEqual:[AFJournal day:0]]) {
-        [self waterStopWithReason:@"浇水结果待确认，身份或日期变更"]; return;
-    }
-    // 严格排除非 transferEnergy 的并发回包，杜绝将扫描/庄园/海洋回包误判为浇水成功或串号！
+    NSString *mismatch=afWaterMismatch(self.myUserId);
+    if (mismatch) { [self waterStopWithReason:[@"浇水结果待确认，" stringByAppendingString:mismatch]]; return; }
     if (resData[@"bubbles"] || resData[@"wateringBubbles"] || resData[@"friendRanking"] || resData[@"totalDatas"] ||
         resData[@"taskInfoList"] || resData[@"antOceanTaskVOList"] || resData[@"subFarmVO"] || resData[@"farmVO"] ||
         resData[@"seaAreaVOs"] || resData[@"moleInfo"] || resData[@"difficultyInfo"] || resData[@"waterLimit"] ||
@@ -1161,7 +1216,11 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSString *code = waterResponseCode(args);
     BOOL limited=[code isEqualToString:@"WATERING_TIMES_LIMIT"];
     BOOL denied=limited || [code isEqualToString:@"WATER_NOT_GET_LOCK"] || [code isEqualToString:@"PARAM_ILLEGAL"];
-    BOOL confirmed=!denied && ![resData[@"success"] isEqual:@NO] && waterResponseSucceeded(args);
+    BOOL risk=[code isEqual:@"SECURITY_RISK"] || [code isEqual:@"USER_OPERATE_LIMIT"];
+    denied=denied || risk;
+    BOOL confirmed=!denied && ![args[@"success"] isEqual:@NO] && ![resData[@"success"] isEqual:@NO] && !args[@"error"] &&
+        ([code isEqual:@"SUCCESS"] || (!code.length && [resData[@"success"] isEqual:@YES]));
+    if (!confirmed) [AFJournal append:[NSString stringWithFormat:@"浇水：【%@】第 %ld 次 · 错误码 %@ · %@",denied ? @"停止" : [resData[@"success"] isEqual:@NO] ? @"失败" : @"待确认",(long)afWaterSlot,code.length ? code : @"未返回",waterResponseSummary(args) ?: @"无说明"]];
     if (!confirmed && !denied && ![resData[@"success"] isEqual:@NO]) {
         [self waterFinishCurrentFriendWithStatus:@"浇水结果未知，待确认"]; return;
     }
@@ -1278,7 +1337,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSArray<NSString *> *friendIds = deferredFriendRankIds.copy;
     [deferredFriendRankIds removeAllObjects];
     deferredRankedFriendIds = nil;
-    [self recordStage:[NSString stringWithFormat:@"本人优先完成，开始好友扫描（%@）", reason]];
+    if ([reason containsString:@"超时"]) [self recordStage:[NSString stringWithFormat:@"收取：【待确认】%@，开始好友扫描；不代表本人收取完成",reason]];
+    else [self recordStage:[NSString stringWithFormat:@"本人优先完成，开始好友扫描（%@）", reason]];
     for (NSString *friendId in friendIds) {
         dispatch_async(globalSerialQueueQuery, ^{
             [self queryFriendsBubbles:friendId];
@@ -2273,6 +2333,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
     return NO;
 }
 
+static void afTraceSend(NSString *msg);
 - (void)safeFlushBridge:(id)bridge message:(NSString *)msg url:(NSString *)url {
     if ([AntForestManager afSafetyPaused]) return;
     if (!bridge || !msg.length) return;
@@ -2284,7 +2345,8 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
             return;
         }
         if ([targetBridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
-            if (![AntForestManager afSafetyPaused]) [targetBridge _doFlushMessageQueue:msg url:targetUrl];
+            if (![AntForestManager afSafetyPaused]) [targetBridge _doFlushMessageQueue:msg url:targetUrl]; else return;
+            afTraceSend(msg);
         }
     };
     if ([NSThread isMainThread]) {
@@ -2311,6 +2373,7 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     NSString *arg2 = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?__webview_options__=bc%3D3194732";
     
     if([self jsBridge]) {
+        afSelfHomeCallback=[NSString stringWithFormat:@"rpc_%@.%@",timeStamp,randNum];
         [self safeFlushBridge:[self jsBridge] message:arg1 url:arg2];
         [self queryUsingCreatureInfo];
     }
@@ -2646,6 +2709,7 @@ static BOOL gCurrentExecutingTaskIsMultiStage = NO;
 static NSMutableDictionary<NSString *, NSNumber *> *gFarmTaskRetryCounts = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gVitalityTaskRetryCounts = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gLastTaskRightsTimes = nil;
+// Scheduling budget only; transport submissions are accounted for separately by afTraceSend.
 static NSMutableDictionary<NSString *, NSNumber *> *gDailyTaskExecCounts = nil;
 static BOOL sSerialRoutineRunning = NO;
 static NSTimeInterval sSerialRoutineStartedAt = 0;
@@ -2665,6 +2729,80 @@ static NSString *sSerialScoutDay = nil;
 static NSInteger sSerialScoutCountToday = 0;
 static NSTimeInterval sLastSerialScoutAt = 0;
 
+static NSString *afModule(NSString *key) {
+    NSString *k=key.uppercaseString ?: @"";
+    if ([k containsString:@"ANTFARM"] && ![k containsString:@"ORCHARD"]) return @"庄园";
+    if ([k containsString:@"FARM"] || [k containsString:@"ORCHARD"] || [k hasPrefix:@"10021:"] || [k hasPrefix:@"3646:"] || [k hasPrefix:@"BABA_"]) return @"农场";
+    if (afDrawScene(k)) return @"森林寻宝";
+    if ([k containsString:@"OCEAN"] || [k containsString:@"RESCUE"]) return @"海洋";
+    if ([k containsString:@"AIFISH"]) return @"AI摸鱼";
+    if ([k containsString:@"DODO"]) return @"物种";
+    if ([k containsString:@"LEYUAN"]) return @"绿洲乐园";
+    if ([k containsString:@"MANOR"] || [k containsString:@"ANTFARM"]) return @"庄园";
+    return @"奖励";
+}
+static NSString *afStamp(void) {
+    NSDateFormatter *f=[NSDateFormatter new]; f.dateFormat=@"HH:mm:ss"; return [f stringFromDate:NSDate.date];
+}
+static NSDictionary *afAudit(NSString *key, NSDictionary *patch) {
+    if (!key.length) return @{};
+    @synchronized(AFJournal.class) {
+        NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+        NSString *today=[AFJournal day:0];
+        NSString *scope=[AFJournal keyForAccount:[AntForestManager sharedInstance].myUserId ?: @"" target:[@"audit:" stringByAppendingString:key]];
+        if (!scope.length) return @{};
+        NSDictionary *store=[d dictionaryForKey:@"af.task.audit.v3"];
+        NSDictionary *all=[store[@"day"] isEqual:today] ? store[@"items"] : nil;
+        NSDictionary *old=all[scope] ?: @{};
+        if (!patch) return old;
+        NSMutableDictionary *row=[old mutableCopy];
+        [row addEntriesFromDictionary:patch];
+        if (patch[@"reason"]) {
+            if (!old[@"first"]) { row[@"first"]=afStamp(); row[@"initial"]=patch[@"reason"]; }
+            row[@"last"]=afStamp();
+        }
+        if (patch[@"sent"]) row[@"sent"]=@([old[@"sent"] integerValue]+1);
+        if (patch[@"hold"]) row[@"holdReason"]=patch[@"reason"];
+        NSMutableDictionary *items=[all mutableCopy] ?: [NSMutableDictionary dictionary]; items[scope]=row;
+        [d setObject:@{@"day":today,@"items":items} forKey:@"af.task.audit.v3"];
+        return row;
+    }
+}
+static NSString *afWhy(NSString *key) {
+    NSDictionary *r=afAudit(key,nil);
+    if (!r[@"first"]) return @"旧记录或未关联，原始原因不可用";
+    return [NSString stringWithFormat:@"首次 %@ %@ · 最近 %@ %@ · 提交报文 %@ · %@",r[@"first"],r[@"initial"],r[@"last"],r[@"holdReason"] ?: r[@"reason"],r[@"sent"] ?: @0,r[@"policy"] ?: @"待确认"];
+}
+// 0: no definitive task decision, 1: manual, 2: closed, 3: temporary, 4: uncertain.
+static int afTaskDecision(int bound,int manual,int closed,int busy,int uncertain) {
+    if (!bound) return 0;
+    if (closed) return 2;
+    if (manual) return 1;
+    if (busy) return 3;
+    return uncertain ? 4 : 0;
+}
+static void afHold(NSString *key, NSString *title, NSString *policy, NSString *reason) {
+    if (!key.length) return;
+    [gDailyFailedTasks addObject:key]; // backward-compatible do-not-send index, not a success/failure verdict
+    afAudit(key,@{@"reason":reason,@"policy":policy,@"title":title ?: key,@"hold":@YES});
+    [AFJournal append:[NSString stringWithFormat:@"%@：【%@】%@ · %@ · %@",afModule(key),policy,title ?: key,key,afWhy(key)] task:key account:[AntForestManager sharedInstance].myUserId];
+}
+static void afTraceSend(NSString *msg) {
+    if (![msg containsString:@"taskType"] || ![msg containsString:@"sceneCode"]) return;
+    id packets=[NSJSONSerialization JSONObjectWithData:[msg dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if (![packets isKindOfClass:NSArray.class]) return;
+    for (id p in packets) {
+        if (![p isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *data=p[@"data"]; if (![data isKindOfClass:NSDictionary.class]) continue;
+        NSString *op=data[@"operationType"]; if (![op isKindOfClass:NSString.class] || !([op containsString:@"finishTask"] || [op containsString:@"applyTask"] || [op containsString:@"receiveTaskAward"] || [op containsString:@"exchange"])) continue;
+        NSArray *body=data[@"requestData"]; if (![body isKindOfClass:NSArray.class] || ![body.firstObject isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *v=body.firstObject;
+        if (![v[@"sceneCode"] isKindOfClass:NSString.class] || ![v[@"taskType"] isKindOfClass:NSString.class]) continue;
+        NSString *key=[NSString stringWithFormat:@"%@:%@",v[@"sceneCode"],v[@"taskType"]];
+        NSDictionary *r=afAudit(key,@{@"sent":@1});
+        [AFJournal append:[NSString stringWithFormat:@"%@：【已提交】%@ · %@ · %@ · 当日报文 %@（非成功次数）",afModule(key),r[@"title"] ?: @"",key,op,r[@"sent"] ?: @"未知"]];
+    }
+}
 static void initDailyTaskCache(void) {
     NSString *today = getCurrentDateString();
     if (!gDailyLoggedClaimKeys) {
@@ -3566,7 +3704,23 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
 static NSString *sNormalDrawActivityId = nil;
 static NSString *sActivityDrawActivityId = nil;
 
+static NSMutableDictionary *afDrawBatches;
+static NSString *afBatchFor(NSString *rid, NSString *batch) {
+    if (![rid isKindOfClass:NSString.class] || !rid.length) return nil;
+    @synchronized(AFJournal.class) {
+        if (!afDrawBatches) afDrawBatches=[NSMutableDictionary dictionary];
+        if (batch) {
+            if (afDrawBatches.count>=96) [afDrawBatches removeObjectForKey:afDrawBatches.allKeys.firstObject];
+            afDrawBatches[rid]=batch;
+        }
+        return afDrawBatches[rid];
+    }
+}
 -(void)queryLotteryTaskListWithForce:(BOOL)force {
+    [self afQueryLotteryFrom:force ? @"主动刷新" : @"普通查询"];
+}
+- (void)afQueryLotteryFrom:(NSString *)source {
+    if ([AntForestManager afSafetyPaused]) return;
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoRewardTasks) return;
     PSDJsBridge *bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
@@ -3577,9 +3731,16 @@ static NSString *sActivityDrawActivityId = nil;
     initDailyTaskCache();
     
     static NSTimeInterval lastQueryLotteryTime = 0;
+    static NSString *lastQueryOwner;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (!force && (now - lastQueryLotteryTime < 2.0)) return;
-    lastQueryLotteryTime = now;
+    @synchronized(self) {
+        if ([lastQueryOwner isEqual:(self.myUserId ?: @"")] && now>=lastQueryLotteryTime && now-lastQueryLotteryTime<2.0) {
+            [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【跳过】%@ · 两秒内重复查询已合并",source]]; return;
+        }
+        lastQueryLotteryTime=now; lastQueryOwner=[self.myUserId copy] ?: @"";
+    }
+    NSString *batch=[NSString stringWithFormat:@"%@ #%@",source,[NSUUID.UUID.UUIDString substringToIndex:8]];
+    [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【记录】%@ · 查询日常及活动清单",batch]];
     
     sLastQueriedSceneCode = @"ANTFOREST_NORMAL_DRAW_TASK";
     [self notifyActiveH5PageToRefresh];
@@ -3600,9 +3761,13 @@ static NSString *sActivityDrawActivityId = nil;
     }
     
     NSString *argDraw1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTFOREST_NORMAL_DRAW_TASK\",\"source\":\"ANTFOREST\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
+    NSArray *packets1=[NSJSONSerialization JSONObjectWithData:[argDraw1 dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    afBatchFor([packets1.firstObject objectForKey:@"callbackId"],batch);
     if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argDraw1 url:urlDraw1];
 
     NSString *argDraw2 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTFOREST_ACTIVITY_DRAW_TASK\",\"source\":\"ANTFOREST\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
+    NSArray *packets2=[NSJSONSerialization JSONObjectWithData:[argDraw2 dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    afBatchFor([packets2.firstObject objectForKey:@"callbackId"],batch);
     if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argDraw2 url:urlDraw2];
 }
 
@@ -5857,7 +6022,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                         if ([executedScenes containsObject:@"DRAW"]) {
                             [self recordStage:@"森林寻宝：【待确认】本批次已处理，2.5 秒后刷新清单核对进度"];
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                [self queryLotteryTaskListWithForce:YES];
+                                [self afQueryLotteryFrom:@"批次核对"];
                                 [self notifyActiveH5PageToRefresh];
                             });
                         }
@@ -6010,8 +6175,14 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             
             if (taskKey.length) {
                 BOOL isDone = NO;
+                NSDictionary *held=afAudit(taskKey,nil);
+                if ([held[@"hold"] boolValue]) {
+                    [AFJournal append:[NSString stringWithFormat:@"%@：【跳过】%@ · %@ · %@",afModule(taskKey),title ?: taskType,taskKey,afWhy(taskKey)]];
+                    dispatch_async(dispatch_get_main_queue(), ^{ [self executeNextVitalityTask]; });
+                    return;
+                }
                 @synchronized(self) {
-                    if (!isMultiIncomplete) {
+                    if (!isMultiIncomplete || [gDailyFailedTasks containsObject:taskKey]) {
                         if ([gDailyFailedTasks containsObject:taskKey]) {
                             isDone = YES;
                         } else if (![action isEqualToString:@"receive"] && [gDailyCompletedTasks containsObject:taskKey] && !isFarmScene) {
@@ -6021,7 +6192,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                     }
                 }
                 if (isDone) {
-                    if (afDrawScene(sceneCode)) [self recordStage:[NSString stringWithFormat:@"森林寻宝：【跳过】%@ · 出队时命中当日完成或失败记录",title]];
+                    if (afDrawScene(sceneCode)) [self recordStage:[NSString stringWithFormat:@"森林寻宝：【跳过】%@ · %@",title,[gDailyFailedTasks containsObject:taskKey] ? afWhy(taskKey) : @"当日已完成"]];
                     // 今日已完成或已确认不可做，异步出队处理下一个，彻底杜绝同步栈深递归与主线程假死
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [self executeNextVitalityTask];
@@ -6093,6 +6264,11 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 scenePrefix = @"阶梯大奖";
             }
             
+            if ([AntForestManager afSafetyPaused]) return;
+            if (taskKey.length && ![action isEqual:@"thirdparty_jump"]) {
+                afAudit(taskKey,@{@"title":title ?: taskType});
+                if (!afDrawScene(sceneCode)) [AFJournal append:[NSString stringWithFormat:@"%@：【执行中】%@ · %@ · %@ · 已出队，尚未确认提交",afModule(taskKey),title ?: taskType,taskKey,action ?: @""]];
+            }
             if (afDrawScene(sceneCode) && taskKey.length && ![action isEqual:@"thirdparty_jump"]) {
                 NSDictionary *verbs=@{@"browse":@"计时浏览",@"finish":@"处理任务",@"receive":@"尝试领奖",@"exchange":@"兑换",@"sign":@"签到"};
                 NSString *verb=verbs[action ?: @""] ?: action ?: @"其他";
@@ -6632,6 +6808,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         NSString *respTaskType = [NSString stringWithFormat:@"%@", finishVO[@"taskType"] ?: (receiveVO[@"taskType"] ?: (data[@"taskType"] ?: (args[@"taskType"] ?: @"")))];
         NSString *respSceneCode = [NSString stringWithFormat:@"%@", finishVO[@"sceneCode"] ?: (receiveVO[@"sceneCode"] ?: (data[@"sceneCode"] ?: (args[@"sceneCode"] ?: @"")))];
         NSString *resolvedKey = (respTaskType.length && respSceneCode.length) ? [NSString stringWithFormat:@"%@:%@", respSceneCode, respTaskType] : gCurrentExecutingTaskKey;
+        BOOL afBound=respTaskType.length && respSceneCode.length && ![respTaskType isEqual:@"<null>"] && ![respSceneCode isEqual:@"<null>"];
         
         // 缓存森林寻宝 activityId（用于活力值兑换机会 exchangeTimesFromTaskopengreen）
         NSDictionary *drawActivity = [data[@"drawActivity"] isKindOfClass:NSDictionary.class] ? data[@"drawActivity"] : nil;
@@ -7222,9 +7399,32 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         BOOL isTaskExecOp = ([opType containsString:@"finishTask"] || [opType containsString:@"receiveTaskAward"] || [opType containsString:@"applyTask"] || [opType containsString:@"exchangeVitality"] || [opType containsString:@"exchangeTimesFromTask"]) && ![opType containsString:@"listTask"] && ![opType containsString:@"query"];
         if (isTaskExecOp) {
             BOOL isSuccess = [resCode isEqualToString:@"100000000"] || [resCode isEqualToString:@"1000"] || [resCode isEqualToString:@"SUCCESS"] || [data[@"success"] boolValue] || [args[@"success"] boolValue] || [resDesc containsString:@"处理成功"] || [resDesc containsString:@"成功"];
-            if (afDrawScene(respSceneCode) && respTaskType.length && !isSuccess && (resCode.length || [data[@"success"] isEqual:@NO])) {
-                [self recordStage:[NSString stringWithFormat:@"森林寻宝：【%@】%@ · %@ · %@ %@",[data[@"success"] isEqual:@NO] ? @"失败" : @"待确认",respTaskType,opType ?: @"任务回包",resCode,resDesc]];
+            BOOL boundTask=afBound;
+            BOOL explicitFailure=[data[@"success"] isEqual:@NO] || [args[@"success"] isEqual:@NO];
+            if ([resDesc containsString:@"未成功"] || [resDesc containsString:@"失败"] || (resCode.length && ![@[@"SUCCESS",@"1000",@"100000000"] containsObject:resCode])) isSuccess=NO;
+            if (explicitFailure || (!isSuccess && (resCode.length || errMsg.length || resDesc.length))) {
+                BOOL busy=[resCode isEqual:@"3000"] || [resCode isEqual:@"999"] || [resDesc containsString:@"繁忙"];
+                NSString *reason=[NSString stringWithFormat:@"%@ · 错误码 %@ · %@",opType,resCode.length ? resCode : @"未返回",resDesc.length ? resDesc : errMsg];
+                BOOL capped=[resDesc containsString:@"今日已达上限"] || [resDesc containsString:@"今日次数已满"] || [resDesc containsString:@"活动已结束"];
+                NSString *status=capped ? @"停止" : busy ? @"暂停" : explicitFailure ? @"失败" : @"待确认";
+                BOOL manual=[resCode isEqual:@"400000040"] || [resCode isEqual:@"400000001"] || [resDesc containsString:@"不支持rpc调用"] || [resDesc containsString:@"任务全局配置不存在"] || [resDesc containsString:@"需手动完成"];
+                BOOL uncertain=([opType containsString:@"exchange"] || [opType containsString:@"receiveTaskAward"]) && !explicitFailure && ![resDesc containsString:@"已领取"] && ![resDesc containsString:@"已完结"] && ![resDesc containsString:@"重复"];
+                int decision=afTaskDecision(afBound,manual,capped,busy,uncertain);
+                if (decision==1 || decision==2 || decision==4) {
+                    NSString *policy=decision==1 ? @"需手动" : decision==2 ? @"停止" : @"待确认";
+                    @synchronized(self) {
+                        if (![gDailyFailedTasks containsObject:resolvedKey]) {
+                            afHold(resolvedKey,[resolvedKey isEqual:gCurrentExecutingTaskKey] ? gCurrentExecutingTaskTitle : respTaskType,policy,reason);
+                            saveDailyTaskCache();
+                        }
+                    }
+                    return;
+                }
+                NSDictionary *audit=boundTask ? afAudit(resolvedKey,@{@"reason":reason}) : nil;
+                [AFJournal append:[NSString stringWithFormat:@"%@：【%@】%@ · %@ · %@",afModule(boundTask ? resolvedKey : opType),status,audit[@"title"] ?: @"",boundTask ? resolvedKey : @"任务未关联，不写入当日失败集合",reason] task:(boundTask ? resolvedKey : nil) account:self.myUserId];
+                if (decision==3) return;
             }
+
             if (!isSuccess && ![resCode isEqualToString:@"400000040"] && resCode.length) {
                 NSLog(@"[AntForestPort] 领奖励·执行回包：%@ (code=%@, desc=%@)", opType, resCode ?: @"-", resDesc ?: @"-");
             }
@@ -7238,7 +7438,16 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 if ([self.lastRpcOperationType containsString:@"receiveTaskAward"] || [self.lastRpcOperationType containsString:@"finishTask"]) {
                     self.lastRpcOperationType = nil;
                 }
-                if (resolvedKey.length) {
+                if (!afBound && resolvedKey.length) {
+                    [AFJournal append:[NSString stringWithFormat:@"%@：【待确认】回包缺少场景或任务标识，不能确认当前任务成功 · %@ %@",afModule(resolvedKey),resCode,resDesc]];
+                    @synchronized(self) {
+                        if ([resolvedKey isEqual:gCurrentExecutingTaskKey] && ![gDailyCompletedTasks containsObject:resolvedKey] && ![gDailyFailedTasks containsObject:resolvedKey]) {
+                            // Do not infer a task verdict from unrelated callbacks.
+                            [AFJournal append:@"奖励：【待确认】等待任务清单核对，不据此更新成功状态"];
+                        }
+                    }
+                }
+                if (afBound && resolvedKey.length && ![data[@"success"] isEqual:@NO] && ![args[@"success"] isEqual:@NO] && ![resDesc containsString:@"失败"] && ![resDesc containsString:@"未成功"]) {
                     BOOL shouldLogClaimSuccess = NO;
                     @synchronized(self) {
                         if (gCurrentExecutingTaskIsMultiStage && ![resDesc containsString:@"已完结"] && ![resDesc containsString:@"超过上限"] && !finishHasNoNextStage) {
@@ -7354,7 +7563,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
                 if (now - lastErrLogTime > 4.0) {
                     lastErrLogTime = now;
-                    NSLog(@"[AntForestPort] 任务中心：服务端提示开小差/繁忙（3000/999），已自动暂停当前重试防风控");
+                    [AFJournal append:@"奖励：【暂停】服务繁忙（3000/999），本次不记为永久失败"];
                 }
             }
         } else if ([resCode isEqualToString:@"400000040"] || [resDesc containsString:@"不支持rpc调用"] || [resCode isEqualToString:@"400000001"] || [resDesc containsString:@"任务全局配置不存在"]) {
@@ -7366,10 +7575,13 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             }
             NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : (([resolvedKey containsString:@"ANTDODO"] || [resolvedKey containsString:@"DODO"]) ? @"神奇物种" : @"领奖励")))));
             BOOL alreadyFailed = NO;
-            if (resolvedKey.length) {
+                if (!respTaskType.length || !respSceneCode.length || [respTaskType isEqual:@"<null>"] || [respSceneCode isEqual:@"<null>"]) {
+                    [AFJournal append:[NSString stringWithFormat:@"奖励：【待确认】错误未关联具体任务，不写失败缓存 · %@ %@",resCode,resDesc]]; return;
+                }
+                if (resolvedKey.length) {
                 @synchronized(self) {
                     alreadyFailed = [gDailyFailedTasks containsObject:resolvedKey];
-                    [gDailyFailedTasks addObject:resolvedKey];
+                    afHold(resolvedKey,[resolvedKey isEqual:gCurrentExecutingTaskKey] ? gCurrentExecutingTaskTitle : respTaskType,@"需手动",[NSString stringWithFormat:@"接口不支持或配置无效 · %@ %@",resCode,resDesc]);
                     [gVitalityTaskRetryCounts removeObjectForKey:resolvedKey];
                     [gFarmTaskRetryCounts removeObjectForKey:resolvedKey];
                     if (vitalityTaskQueue.count > 0) {
@@ -7760,7 +7972,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     [gDailyCompletedTasks removeObject:taskKey];
                     if ([gDailyFailedTasks containsObject:taskKey]) {
                         NSInteger currRetries = [gVitalityTaskRetryCounts[taskKey] integerValue];
-                        if (currRetries < 3) {
+                        if (currRetries < 3 && ![afAudit(taskKey,nil)[@"hold"] boolValue]) {
                             [gDailyFailedTasks removeObject:taskKey];
                         }
                     }
@@ -7795,7 +8007,9 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             
             // 针对失败任务，坚决跳过，杜绝重复排队重试导致死循环
             if ([gDailyFailedTasks containsObject:taskKey]) {
-                afRow[@"reason"]=@"跳过：当日失败记录，请手动检查"; afRow[@"state"]=@"需手动";
+                NSDictionary *hold=afAudit(taskKey,nil);
+                afRow[@"reason"]=[@"跳过：" stringByAppendingString:afWhy(taskKey)];
+                afRow[@"state"]=[hold[@"policy"] isEqual:@"需手动"] ? @"需手动" : [hold[@"policy"] isEqual:@"停止"] ? @"停止" : @"待确认";
                 if (leyuanTasks && [leyuanTasks containsObject:t]) {
                     leyuanSkippedCount++;
                 }
@@ -7815,10 +8029,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 NSString *accTaskKey = [NSString stringWithFormat:@"%@:%@", sceneCode, taskType];
                 NSInteger accRetries = [gVitalityTaskRetryCounts[accTaskKey] integerValue];
                 if (accRetries >= 3 || [gDailyFailedTasks containsObject:accTaskKey]) {
-                afRow[@"state"]=@"需手动"; afRow[@"reason"]=@"跳过：阶梯任务已达重试限制";
+                afRow[@"state"]=@"停止"; afRow[@"reason"]=@"跳过：阶梯任务已达重试限制";
                     @synchronized(self) {
                         if (![gDailyFailedTasks containsObject:accTaskKey]) {
-                            [gDailyFailedTasks addObject:accTaskKey];
+                            afHold(accTaskKey,taskTitle,@"停止",@"阶梯任务达到重试上限");
                             saveDailyTaskCache();
                         }
                     }
@@ -7883,10 +8097,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             NSInteger effectiveLimit = (rightsTimesLimit > 0) ? MIN(rightsTimesLimit, 10) : 1;
             NSInteger maxDailyExecs = (effectiveLimit > 1) ? (effectiveLimit + 2) : 3;
             if (dailyExecs >= maxDailyExecs) {
-                afRow[@"state"]=@"需手动"; afRow[@"reason"]=@"跳过：达到当日排程上限";
+                afRow[@"state"]=@"停止"; afRow[@"reason"]=@"跳过：达到当日排程上限";
                 @synchronized(self) {
                     if (![gDailyFailedTasks containsObject:taskKey]) {
-                        [gDailyFailedTasks addObject:taskKey];
+                        afHold(taskKey,taskTitle,@"停止",@"达到当日排程上限，不代表服务端拒绝");
                         saveDailyTaskCache();
                     }
                 }
@@ -7908,10 +8122,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             NSInteger vRetries = [gVitalityTaskRetryCounts[taskKey] integerValue];
             NSInteger maxRetries = (rightsTimesLimit > 1 || hasPendingAward) ? 3 : 2;
             if (vRetries >= maxRetries || [gDailyFailedTasks containsObject:taskKey]) {
-                afRow[@"state"]=@"需手动"; afRow[@"reason"]=@"跳过：连续尝试未见进度或已记失败";
+                afRow[@"state"]=@"待确认"; afRow[@"reason"]=@"跳过：连续尝试未见进度或已记失败";
                 @synchronized(self) {
                     if (![gDailyFailedTasks containsObject:taskKey]) {
-                        [gDailyFailedTasks addObject:taskKey];
+                        afHold(taskKey,taskTitle,@"待确认",[NSString stringWithFormat:@"连续 %ld 次处理未见进度，暂停并等待清单核对",(long)vRetries]);
                         saveDailyTaskCache();
                     }
                 }
@@ -8120,6 +8334,20 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 if (afDrawScene(entry[@"sceneCode"]) && ![entry[@"action"] isEqual:@"thirdparty_jump"])
                     [planned addObject:[NSString stringWithFormat:@"%@:%@",entry[@"sceneCode"],entry[@"taskType"]]];
             }
+            NSString *batchRef=afBatchFor(args[@"responseId"] ?: args[@"callbackId"],nil) ?: @"来源未关联";
+            NSString *pool=[afDrawOrder.firstObject componentsSeparatedByString:@":"].firstObject;
+            NSString *scope=[NSString stringWithFormat:@"%@:%@:%@",[AFJournal day:0],self.myUserId ?: @"",pool];
+            static NSMutableDictionary *lastLists;
+            BOOL folded=NO;
+            @synchronized(AFJournal.class) {
+                if (!lastLists || lastLists.count>64) lastLists=[NSMutableDictionary dictionary];
+                NSDictionary *prior=lastLists[scope];
+                NSTimeInterval age=-[prior[@"when"] timeIntervalSinceNow];
+                folded=self.myUserId.length && age>=0 && age<5 && [prior[@"rows"] isEqual:afDrawRows] && [prior[@"planned"] isEqual:planned];
+                if (!folded) lastLists[scope]=@{@"when":NSDate.date,@"rows":[afDrawRows copy],@"planned":[planned copy]};
+            }
+            if (folded) [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【汇总】%@ · %@ · 相同清单已折叠，进度无变化",batchRef,pool]];
+            else {
             for (NSString *identity in afDrawOrder) {
                 NSDictionary *row=afDrawRows[identity]; NSString *status=row[@"state"];
                 counts[status]=@([counts[status] integerValue]+1);
@@ -8129,9 +8357,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 NSMutableArray *parts=[NSMutableArray arrayWithObject:row[@"text"]];
                 if (progress.length) [parts addObject:progress];
                 if (reason.length) [parts addObject:reason];
-                [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【%@】%@",status,[parts componentsJoinedByString:@" · "]]];
+                [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【%@】%@ · %@",[status isEqual:@"成功"] ? @"已完成" : status,[parts componentsJoinedByString:@" · "],batchRef] task:identity account:self.myUserId];
             }
-            [self recordStage:[NSString stringWithFormat:@"森林寻宝：【汇总】本次清单 %lu 项 · 已完成 %@ · 未完成 %@ · 待领取 %@ · 需手动 %@ · 待确认 %@（非全天累计）",(unsigned long)afDrawOrder.count,counts[@"成功"] ?: @0,counts[@"未完成"] ?: @0,counts[@"待领取"] ?: @0,counts[@"需手动"] ?: @0,counts[@"待确认"] ?: @0]];
+            [self recordStage:[NSString stringWithFormat:@"森林寻宝：【汇总】%@ · %@ · 本次清单 %lu 项 · 已完成 %@ · 未完成 %@ · 待领取 %@ · 需手动 %@ · 停止 %@ · 待确认 %@（非全天累计）",batchRef,pool,(unsigned long)afDrawOrder.count,counts[@"成功"] ?: @0,counts[@"未完成"] ?: @0,counts[@"待领取"] ?: @0,counts[@"需手动"] ?: @0,counts[@"停止"] ?: @0,counts[@"待确认"] ?: @0]];
+        }
         }
         BOOL shouldStartLoop = NO;
         BOOL afDidEnqueue=NO;
@@ -8342,7 +8571,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     if ([gDailyCompletedTasks containsObject:taskKey]) {
                         [gDailyCompletedTasks removeObject:taskKey];
                     }
-                    if ([gDailyFailedTasks containsObject:taskKey]) {
+                    if ([gDailyFailedTasks containsObject:taskKey] && ![afAudit(taskKey,nil)[@"hold"] boolValue]) {
                         [gDailyFailedTasks removeObject:taskKey];
                     }
                     saveDailyTaskCache();
@@ -13439,7 +13668,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
                 if (canClaim) {
                     @synchronized(self) {
                         if ([gDailyCompletedTasks containsObject:taskKey]) [gDailyCompletedTasks removeObject:taskKey];
-                        if ([gDailyFailedTasks containsObject:taskKey]) [gDailyFailedTasks removeObject:taskKey];
+                        if ([gDailyFailedTasks containsObject:taskKey] && ![afAudit(taskKey,nil)[@"hold"] boolValue]) [gDailyFailedTasks removeObject:taskKey];
                         if (gFarmTaskRetryCounts[taskKey]) {
                             [gFarmTaskRetryCounts removeObjectForKey:taskKey];
                         }
@@ -13529,13 +13758,13 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
                         NSString *retryKey = isMulti ? [NSString stringWithFormat:@"%@:stage_%ld", taskKey, (long)rTimes] : taskKey;
                         @synchronized(self) {
                             if ([gDailyFailedTasks containsObject:taskKey]) {
-                                [skippedDiagList addObject:[NSString stringWithFormat:@"%@[服务端拒收]", taskTitle]];
+                                [skippedDiagList addObject:[NSString stringWithFormat:@"%@[跳过：%@]", taskTitle,afWhy(taskKey)]];
                                 continue;
                             }
                             NSInteger retries = [gFarmTaskRetryCounts[retryKey] integerValue];
                             if (retries >= 2) {
                                 NSLog(@"🌾 [芭芭农场] 任务【%@】(%@) 已尝试执行但服务端仍未完成，自动标记今日跳过避免重复刷屏", taskTitle, retryKey);
-                                [gDailyFailedTasks addObject:taskKey];
+                                afHold(taskKey,taskTitle,@"待确认",@"农场连续两次处理未确认完成，等待清单核对");
                                 saveDailyTaskCache();
                                 [skippedDiagList addObject:[NSString stringWithFormat:@"%@[需手动交互]", taskTitle]];
                                 continue;
@@ -14019,7 +14248,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             }
             for (NSString *key in [gDailyFailedTasks allObjects]) {
                 if ([key.lowercaseString containsString:@"taobao"] || [key.lowercaseString containsString:@"tb_"]) {
-                    [gDailyFailedTasks removeObject:key];
+                    if (![afAudit(key,nil)[@"hold"] boolValue]) [gDailyFailedTasks removeObject:key];
                 }
             }
         }
@@ -14252,7 +14481,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     [self queryVitalityTaskListWithForce:YES];
                 }];
                 [steps addObject:^{
-                    [self queryLotteryTaskListWithForce:YES];
+                    [self afQueryLotteryFrom:@"自动调度"];
                 }];
                 [steps addObject:^{
                     [self queryLeyuanTaskListWithForce:YES];
@@ -15165,12 +15394,33 @@ static BOOL oceanPlanLoggedThisRound = NO;
         if ([args isKindOfClass:NSDictionary.class]) {
             NSDictionary *dict = args;
             NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
+            NSDictionary *login=[resData[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"loginUserBaseInfo"] : dict[@"loginUserBaseInfo"];
+            NSString *verified=[login isKindOfClass:NSDictionary.class] ? login[@"userId"] : nil;
+            if (afSelfHomeCallback.length && [afSelfHomeCallback isEqual:(dict[@"responseId"] ?: dict[@"callbackId"])]) {
+                afSelfHomeCallback=nil;
+                NSDictionary *owner=resData[@"userBaseInfo"] ?: dict[@"userBaseInfo"];
+                if (!verified && [owner isKindOfClass:NSDictionary.class]) verified=owner[@"userId"];
+            }
+            if ([verified isKindOfClass:NSString.class] && verified.length) {
+                afVerifiedLogin=[verified copy]; afVerifiedDay=[AFJournal day:0];
+                if (![self.myUserId isEqual:verified]) self.myUserId=verified;
+            }
             [self updateWaterFriendListFromResponse:args];
-            if (waterRunning) {
+            id waterId=dict[@"responseId"] ?: dict[@"callbackId"];
+            if (waterRunning || ([waterId isKindOfClass:NSString.class] && [waterId hasPrefix:@"water_"])) {
                 [self handleWaterResponse:args];
             }
             NSString *opType = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: (resData[@"operationType"] ?: (self.lastRpcOperationType ?: @""))];
             NSString *respId = [NSString stringWithFormat:@"%@", dict[@"responseId"] ?: (dict[@"callbackId"] ?: @"")];
+            if ([resData[@"success"] isEqual:@NO] || [dict[@"success"] isEqual:@NO]) {
+                NSString *actual=[NSString stringWithFormat:@"%@",dict[@"operationType"] ?: resData[@"operationType"] ?: @""];
+                NSString *kind=actual.lowercaseString;
+                NSString *topic=[kind containsString:@"antocean"] ? @"海洋" : [kind containsString:@"antfarm"] ? @"庄园" : [kind containsString:@"orchard"] ? @"农场" : [kind containsString:@"aifish"] ? @"AI摸鱼" : [kind containsString:@"antforest"] ? @"收取" : [kind containsString:@"antiep"] ? @"奖励" : nil;
+                if (topic && ![kind containsString:@"antieptask"]) {
+                    NSDictionary *v=resData ?: dict;
+                    [AFJournal append:[NSString stringWithFormat:@"%@：【失败】%@ · 错误码 %@ · %@",topic,actual,v[@"resultCode"] ?: v[@"code"] ?: @"未返回",v[@"resultDesc"] ?: v[@"desc"] ?: v[@"errorMessage"] ?: @"无说明"]];
+                }
+            }
             BOOL isOurSilentRpc = [respId containsString:@"af_silent_"];
             BOOL isOurSilentRank = [respId containsString:@"af_silent_rank_"];
             
@@ -15499,13 +15749,13 @@ static BOOL oceanPlanLoggedThisRound = NO;
             NSDictionary *dictLoginBase = [dict[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"loginUserBaseInfo"] : nil;
             NSDictionary *resCombineUserBase = ([resData[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
             NSDictionary *dictCombineUserBase = ([dict[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
-            NSString *curUid = resUserBase[@"userId"] ?: dictUserBase[@"userId"] ?: resUserEnergy[@"userId"] ?: dictUserEnergy[@"userId"] ?: resLoginBase[@"userId"] ?: dictLoginBase[@"userId"] ?: resCombineUserBase[@"userId"] ?: dictCombineUserBase[@"userId"];
+            NSString *curUid = resLoginBase[@"userId"] ?: dictLoginBase[@"userId"];
             if ([curUid isKindOfClass:NSString.class] && curUid.length) {
                 if (!self.myUserId.length) {
                     self.myUserId = curUid;
                     [self recordStage:@"本人账户已识别"];
                 }
-                [[NSUserDefaults standardUserDefaults] setObject:curUid forKey:@"lastKnownUserId"];
+                // Only the setter persists an accepted identity, not a visited friend.
             }
             
             // 巡护动物能量球成功回包校验 (支持新版 collectMonopolyCreatureEnergy 与经典 collectAnimalRobEnergy)
@@ -15681,8 +15931,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
             
             if(!isCollectBubbleResp && (bubblesList || wateringBubblesList) && userInfoMap) {
                 // 1. 提取登录账户 UID (loginUserBaseInfo 恒等于当前登录用户)
-                NSString *loginUid = dict[@"loginUserBaseInfo"][@"userId"] ?: resData[@"loginUserBaseInfo"][@"userId"];
-                if (loginUid.length) {
+                NSString *loginUid = resLoginBase[@"userId"] ?: dictLoginBase[@"userId"];
+                if (![loginUid isKindOfClass:NSString.class]) loginUid=nil;
+                if ([loginUid isKindOfClass:NSString.class] && loginUid.length) {
                     if (!self.myUserId.length || ![self.myUserId isEqualToString:loginUid]) {
                         self.myUserId = loginUid;
                         [self recordStage:@"本人账户已识别"];

@@ -2196,7 +2196,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.2-fix2";
+    verTitle.text = @"AntForestPort v3.3.2-fix3";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2900,11 +2900,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.2-fix2 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix3 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #elif ENABLE_PROBE_LOGS
-    [versionButton setTitle:@"当前版本：v3.3.2-fix2 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix3 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.2-fix2 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix3 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3196,7 +3196,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 - (void)openJournal:(UIButton *)sender {
     AntForestManager *m=AntForestManager.sharedInstance;
-    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix2\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关"];
+    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix3\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关"];
     [self presentViewController:[AFJournal viewerWithHeader:header] animated:YES completion:nil];
 }
 
@@ -3740,8 +3740,8 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.lotteryH5Url = url.absoluteString;
         }
         NSLog(@"[AntForestPort] 🎰 进入森林寻宝，已就绪 Bridge: %@", bridge);
-        [manager recordStage:@"森林寻宝：进入寻宝界面，已就绪 Bridge，开始拉取寻宝任务与抽奖机会..."];
-        NSArray<NSNumber *> *delays = @[@400, @1200, @2500];
+        [manager recordStage:@"森林寻宝：进入寻宝界面，等待页面就绪"];
+        NSArray<NSNumber *> *delays = @[@1200];
         for (NSNumber *d in delays) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([d integerValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 NSURL *cur = urlFromController(self);
@@ -3751,7 +3751,8 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
                         manager.lotteryBridge = b;
                         manager.lotteryH5Url = cur.absoluteString;
                     }
-                    [manager queryLotteryTaskListWithForce:YES];
+                    if (b && [b respondsToSelector:@selector(_doFlushMessageQueue:url:)]) [manager afQueryLotteryFrom:@"页面进入"];
+                        else [manager recordStage:@"森林寻宝：【跳过】页面尚未就绪，未提交查询"];
                 }
             });
         }

@@ -35,6 +35,7 @@ static NSArray *sql(NSString *text, NSArray *params) {
     }
     sqlite3_finalize(st); return rc==SQLITE_DONE ? rows : nil;
 }
+static BOOL afTaskColumn;
 static BOOL ready(void) {
     if (!db) {
         NSFileManager *fm=NSFileManager.defaultManager;
@@ -49,6 +50,14 @@ static BOOL ready(void) {
             sqlite3_close(db); db=NULL; return NO;
         }
         sqlite3_busy_timeout(db,300);
+        NSArray *columns=sql(@"PRAGMA table_info(events)",@[]);
+        BOOL hasTask=NO;
+        for (NSArray *col in columns) if ([col[1] isEqual:@"task_key"]) hasTask=YES;
+        if (columns && !hasTask) sql(@"ALTER TABLE events ADD COLUMN task_key TEXT /* 账号与任务的组合摘要 */",@[]);
+        // Never disable the independent watering guard if the optional migration fails.
+        sqlite3_stmt *probe=NULL;
+        afTaskColumn=sqlite3_prepare_v2(db,"SELECT task_key FROM events LIMIT 0",-1,&probe,NULL)==SQLITE_OK;
+        sqlite3_finalize(probe);
     }
     NSString *today=[AFJournal day:0];
     if (![lastClean isEqual:today]) {
@@ -59,7 +68,7 @@ static BOOL ready(void) {
     return YES;
 }
 static NSArray *topics(void) { return @[@"全部功能",@"森林寻宝",@"金豆夺宝",@"AI摸鱼",@"绿洲乐园",@"浇水",@"海洋",@"庄园",@"农场",@"物种",@"能量雨",@"安全暂停",@"后台",@"复活",@"奖励",@"巡护",@"收取",@"其他"]; }
-static NSArray *states(void) { return @[@"全部状态",@"汇总",@"排队",@"执行中",@"待领取",@"未完成",@"需手动",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
+static NSArray *states(void) { return @[@"全部状态",@"已完成",@"已提交",@"停止",@"汇总",@"排队",@"执行中",@"待领取",@"未完成",@"需手动",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
 // Only fixed labels and an optional gram count are archived, never raw response text.
 static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     for (NSString *label in labels) if ([s containsString:label]) return label;
@@ -77,7 +86,9 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     AFJournalPanel *panel=[AFJournalPanel new]; panel.reportHeader=header;
     return [[UINavigationController alloc] initWithRootViewController:panel];
 }
-+ (void)append:(NSString *)message {
++ (void)append:(NSString *)message { [self append:message task:nil account:nil]; }
++ (void)append:(NSString *)message task:(NSString *)task account:(NSString *)account {
+    NSString *taskKey=task.length ? [self keyForAccount:account target:[@"journal:" stringByAppendingString:task]] : nil;
     NSString *original=[message copy];
     if (!original.length) return;
     NSDate *when=NSDate.date;
@@ -90,18 +101,22 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
         NSString *prefix=[detail componentsSeparatedByString:@"："].firstObject;
         NSArray *categories=[topics() subarrayWithRange:NSMakeRange(1,topics().count-1)];
         NSString *topic=match(prefix,categories,nil) ?: match(detail,categories,@"其他");
-        if ([topic isEqual:@"其他"] && [detail containsString:@"气泡"]) topic=@"收取";
+        if ([topic isEqual:@"其他"] && ([detail containsString:@"气泡"] || [detail containsString:@"好友扫描"] || [detail containsString:@"本轮扫描"])) topic=@"收取";
         NSString *state=nil;
         for (NSString *label in states()) {
-            if ([detail hasPrefix:[NSString stringWithFormat:@"森林寻宝：【%@】",label]]) { state=label; break; }
+            if (prefix.length<16 && [detail hasPrefix:[NSString stringWithFormat:@"%@：【%@】",prefix,label]]) { state=label; break; }
         }
         if (!state) {
-            for (NSArray *rule in @[@[@"暂停",@"安全暂停",@"访问受限"],@[@"需手动",@"手动交互",@"手动完成"],@[@"跳过",@"已达上限"],@[@"待确认",@"超时",@"未确认",@"结果未知",@"已提交",@"正在提交"],@[@"失败",@"未成功",@"异常",@"拒绝",@"错误"],@[@"未完成"],@[@"执行中",@"正在"],@[@"成功",@"领取完成",@"已领取",@"已完成"]]) {
+            for (NSArray *rule in @[@[@"停止",@"已停止"],@[@"暂停",@"安全暂停",@"访问受限"],@[@"需手动",@"手动交互",@"手动完成"],@[@"跳过",@"已达上限"],@[@"待确认",@"超时",@"未确认",@"结果未知",@"已提交",@"正在提交"],@[@"失败",@"未成功",@"异常",@"拒绝",@"错误"],@[@"未完成"],@[@"执行中",@"正在"],@[@"成功",@"领取完成",@"已领取",@"已完成"]]) {
                 if (match(detail,rule,nil)) { state=rule.firstObject; break; }
             }
         }
         if (!state) state=@"记录";
-        if (!ready() || !sql(@"INSERT INTO events(day,clock,topic,status,detail) VALUES(?,?,?,?,?)",@[stamp(when,@"yyyy-MM-dd"),stamp(when,@"HH:mm:ss"),topic,state,detail])) lostEvents=YES;
+        NSArray *values=@[stamp(when,@"yyyy-MM-dd"),stamp(when,@"HH:mm:ss"),topic,state,detail];
+        if (!ready()) { lostEvents=YES; return; }
+        if (taskKey.length && afTaskColumn) {
+            if (!sql(@"INSERT OR ABORT INTO events(day,clock,topic,status,detail,task_key) VALUES(?,?,?,?,?,?)",[values arrayByAddingObject:taskKey])) lostEvents=YES;
+        } else if (!sql(@"INSERT INTO events(day,clock,topic,status,detail) VALUES(?,?,?,?,?)",values)) lostEvents=YES;
     }});
 }
 + (void)clear {
@@ -127,7 +142,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
         if (!sql(@"INSERT INTO guard(day,k,slot,state,tries) VALUES(?,?,?,'pending',1) ON CONFLICT(day,k,slot) DO UPDATE SET state='pending',tries=tries+1 WHERE state='failed' AND tries<4",args)) return;
         if (sqlite3_changes(db)==1) { reason=nil; return; }
         NSString *state=[sql(@"SELECT state FROM guard WHERE day=? AND k=? AND slot=?",args).firstObject firstObject];
-        reason=[state isEqual:@"done"] ? @"已完成" : [state isEqual:@"failed"] ? @"重试已达上限" : @"待确认或已停止";
+        reason=[state isEqual:@"done"] ? @"已完成" : [state isEqual:@"failed"] ? @"重试已达上限" : [state isEqual:@"pending"] ? @"待确认，原请求未核实，不补发" : @"已停止";
     });
     return reason;
 }
@@ -146,6 +161,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     UIStackView *_bar;
     UILabel *_summary;
     NSInteger _dayIndex, _topic, _state, _page, _generation;
+    NSString *_keyword;
     long long _snapshot;
 }
 - (void)viewDidLoad {
@@ -161,10 +177,10 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     }
     _summary=[UILabel new]; _summary.numberOfLines=0; _summary.font=[UIFont systemFontOfSize:13]; _summary.textAlignment=NSTextAlignmentCenter;
     UIStackView *top=[[UIStackView alloc] initWithArrangedSubviews:@[_bar,_summary]]; top.axis=UILayoutConstraintAxisVertical;
-    top.frame=CGRectMake(0,0,self.view.bounds.size.width,210); top.distribution=UIStackViewDistributionFill; [_bar.heightAnchor constraintEqualToConstant:50].active=YES;
+    top.frame=CGRectMake(0,0,self.view.bounds.size.width,255); top.distribution=UIStackViewDistributionFill; [_bar.heightAnchor constraintEqualToConstant:50].active=YES;
     self.tableView.tableHeaderView=top;
     UIStackView *bottom=[UIStackView new]; bottom.distribution=UIStackViewDistributionFillEqually; bottom.frame=CGRectMake(0,0,self.view.bounds.size.width,52);
-    for (NSString *text in @[@"上一页",@"刷新",@"下一页"]) {
+    for (NSString *text in @[@"上一页",@"刷新",@"下一页",@"搜索"]) {
         UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem]; b.tag=bottom.arrangedSubviews.count;
         [b setTitle:text forState:UIControlStateNormal]; [b addTarget:self action:@selector(page:) forControlEvents:UIControlEventTouchUpInside]; [bottom addArrangedSubview:b];
     }
@@ -173,6 +189,17 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
 }
 - (void)closePanel { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)page:(UIButton *)b {
+    if (b.tag==3) {
+        UIAlertController *a=[UIAlertController alertControllerWithTitle:@"按任务、原因或错误码搜索" message:@"留空清除搜索" preferredStyle:UIAlertControllerStyleAlert];
+        [a addTextFieldWithConfigurationHandler:^(UITextField *t){ t.text=self->_keyword; }];
+        __weak UIAlertController *weakAlert=a;
+        [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x){
+            self->_keyword=[weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            self->_page=0; self->_snapshot=0; [self fetch:0];
+        }]];
+        [self presentViewController:a animated:YES completion:nil]; return;
+    }
     if (b.tag==1) { _page=0; _snapshot=0; }
     else if (b.tag==0 && _page>0) _page--;
     else if (b.tag==2 && _rows.count>100) _page++;
@@ -210,6 +237,8 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     NSMutableString *where=[@" FROM events WHERE day=?" mutableCopy]; NSMutableArray *params=[NSMutableArray arrayWithObject:filters[0]];
     if (_topic) { [where appendString:@" AND topic=?"]; [params addObject:filters[1]]; }
     if (_state) { [where appendString:@" AND status=?"]; [params addObject:filters[2]]; }
+    NSString *keyword=[_keyword copy] ?: @"";
+    if (keyword.length) { [where appendString:@" AND instr(detail,?)>0"]; [params addObject:keyword]; }
     _summary.text=@"读取中…";
     dispatch_async(journalQueue(), ^{ @autoreleasepool {
         BOOL ok=ready(); long long maxID=snapshot;
@@ -220,17 +249,25 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
         [where appendString:@" AND id<=CAST(? AS INTEGER)"]; [params addObject:@(maxID).stringValue];
         NSString *query=[@"SELECT clock,topic,status,detail" stringByAppendingString:where];
         NSArray *counts=ok ? sql([NSString stringWithFormat:@"SELECT status,count(*)%@ GROUP BY status",where],params) : nil;
+        NSArray *taskCounts=ok && afTaskColumn ? sql(@"SELECT status,count(*) FROM events WHERE id IN (SELECT max(id) FROM events WHERE day=? AND id<=CAST(? AS INTEGER) AND task_key IS NOT NULL GROUP BY task_key) GROUP BY status ORDER BY status",@[filters[0],@(maxID).stringValue]) : nil;
+        NSMutableArray *totals=[NSMutableArray array];
+        for (NSArray *pair in taskCounts) [totals addObject:[pair componentsJoinedByString:@" "]];
+        NSString *tasks=totals.count ? [@"全日已关联任务（每项最新状态）：" stringByAppendingString:[totals componentsJoinedByString:@" · "]] : @"";
         NSArray *water=ok ? sql(@"SELECT coalesce(sum(tries),0),coalesce(sum(tries-1),0),coalesce(sum(state='done'),0),coalesce(sum(state='pending'),0),coalesce(sum(state='failed'),0),coalesce(sum(state='blocked'),0) FROM guard WHERE day=?",@[filters[0]]).firstObject : nil;
         NSString *stats=water ? [NSString stringWithFormat:@"全日浇水（本机）尝试%@ · 重试%@ · 成功%@ · 待确认%@ · 失败%@ · 停止%@",water[0],water[1],water[2],water[3],water[4],water[5]] : @"浇水统计不可用";
         NSMutableArray *labels=[NSMutableArray array]; NSInteger total=0;
         for (NSArray *pair in counts) { total+=[pair[1] integerValue]; [labels addObject:[pair componentsJoinedByString:@" "]]; }
         NSString *summary=[NSString stringWithFormat:@"%@%ld 条 · 第 %ld/%ld 页\n%@",lostEvents?@"有写入失败 · ":@"",(long)total,(long)page+1,(long)MAX(1,(total+99)/100),[labels componentsJoinedByString:@"  "]];
+        summary=[NSString stringWithFormat:@"按事件统计（非任务去重）%@\n%@",keyword.length ? [@" · 搜索：" stringByAppendingString:keyword] : @"",summary];
         if ([filters[1] isEqual:@"全部功能"] || [filters[1] isEqual:@"浇水"]) summary=[summary stringByAppendingFormat:@"\n%@",stats];
+        if (tasks.length) summary=[summary stringByAppendingFormat:@"\n%@",tasks];
         NSArray *rows=counts ? sql([query stringByAppendingFormat:@" ORDER BY id DESC LIMIT 101 OFFSET %ld",(long)(100*page)],params) : nil;
         NSMutableString *text=nil;
         if (mode && rows) {
             text=[NSMutableString stringWithFormat:@"%@ · 业务明细（旧记录为摘要） · %ld 条%@\n",[filters componentsJoinedByString:@" · "],(long)total,lostEvents?@"（有写入失败）":@""];
+            if (keyword.length) [text appendFormat:@"搜索：%@\n",keyword];
             if ([filters[1] isEqual:@"全部功能"] || [filters[1] isEqual:@"浇水"]) [text appendFormat:@"%@\n",stats];
+            if (tasks.length) [text appendFormat:@"%@\n",tasks];
             [text insertString:report atIndex:0];
             for (NSInteger offset=0;offset<total;offset+=500) { @autoreleasepool {
                 NSArray *batch=sql([query stringByAppendingFormat:@" ORDER BY id LIMIT 500 OFFSET %ld",(long)offset],params);
