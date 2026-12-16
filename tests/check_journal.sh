@@ -8,6 +8,35 @@ grep -Fq 'AFJournal finish:' antforest/AntForestManager.m
 grep -Fq 'AFJournal viewerWithHeader:' PortEntry.m
 test "$(grep -c -- '-lsqlite3' Makefile)" -eq 4
 if grep -E 'waterTransferRetryCount|setObject:data forKey:@"logRecord"' antforest/AntForestManager.m; then exit 1; fi
+# Verify the production decision functions, not a reimplementation.
+python3 - <<'PY'
+from pathlib import Path
+import subprocess,tempfile
+m=Path('antforest/AntForestManager.m').read_text()
+j=Path('antforest/AFJournal.m').read_text()
+assert '森林寻宝：当前所有任务奖励已全部领取完毕' not in m
+assert '森林寻宝：【排队】' in m and '森林寻宝：【执行中】' in m and '森林寻宝：【汇总】' in m
+assert 'NSString *detail=[original stringByTrimming' in j and 'detail=match(message' not in j
+assert 'afObservedProgress(self.myUserId' in m and 'afTaskHint(t,baseInfo' in m
+source=m[m.index('static int afDrawListState'):m.index('static BOOL afDrawScene')]
+with tempfile.TemporaryDirectory() as tmp:
+    exe=tmp+'/audit'
+    subprocess.run(['cc','-x','c','-','-o',exe],input=source+"""
+#include <assert.h>
+int main(void) {
+ assert(afDrawListState(0,1,1,0,0)==2);
+ assert(afDrawListState(0,0,1,1,0)==2);
+ assert(afDrawListState(1,0,0,0,0)==1);
+ assert(afDrawListState(0,0,0,1,0)==3);
+ assert(afDrawListState(0,0,0,0,0)==0);
+ assert(afDrawListState(0,1,0,1,1)==0);
+ for(int i=0;i<8;i++) assert(afDrawRewardConfirmed(i&1,i&2,i&4)==(i==3));
+ return 0;
+}
+""",text=True,check=True)
+    subprocess.run([exe],check=True)
+print('PASS journal detail and 14 draw status/award cases')
+PY
 if command -v node >/dev/null && node -e 'require("node:sqlite")' 2>/dev/null; then
 node <<'JS'
 const fs=require('fs'),assert=require('assert/strict'),{DatabaseSync}=require('node:sqlite');
@@ -32,6 +61,9 @@ for(const args of [['2026-12-16','a','1'],['2026-12-15','a','2'],['2026-12-15','
 assert.equal(finish.run('done','2026-12-15','a','2').changes,1);
 assert.equal(finish.run('blocked','2026-12-15','b','1').changes,1);
 assert.deepEqual(Object.values(db.prepare(sql('SELECT coalesce(sum(tries)')).get('2026-12-15')),[6,3,1,0,1,1]);
+const line='去森林市集逛一逛 · 浏览市集15s · 上次次数 0/2 → 本次次数 1/2';
+write.run('2026-12-16','15:02:00','森林寻宝','未完成',line);
+assert.equal(db.prepare('SELECT detail FROM events WHERE topic=? AND status=?').get('森林寻宝','未完成').detail,line);
 db.exec(sql('DELETE FROM events"'));assert.equal(count(''),0);
 for(const args of [k,['2026-12-16','a','1'],['2026-12-15','a','2'],['2026-12-15','b','1']])assert.equal(claim.run(...args).changes,0);
 db.close();console.log('PASS SQL retention, snapshot paging, isolation, locks and daily retry ceiling');

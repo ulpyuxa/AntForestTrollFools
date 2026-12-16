@@ -58,8 +58,8 @@ static BOOL ready(void) {
     }
     return YES;
 }
-static NSArray *topics(void) { return @[@"全部功能",@"浇水",@"海洋",@"庄园",@"农场",@"物种",@"能量雨",@"安全暂停",@"后台",@"复活",@"奖励",@"巡护",@"收取",@"其他"]; }
-static NSArray *states(void) { return @[@"全部状态",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
+static NSArray *topics(void) { return @[@"全部功能",@"森林寻宝",@"金豆夺宝",@"AI摸鱼",@"绿洲乐园",@"浇水",@"海洋",@"庄园",@"农场",@"物种",@"能量雨",@"安全暂停",@"后台",@"复活",@"奖励",@"巡护",@"收取",@"其他"]; }
+static NSArray *states(void) { return @[@"全部状态",@"汇总",@"排队",@"执行中",@"待领取",@"未完成",@"需手动",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
 // Only fixed labels and an optional gram count are archived, never raw response text.
 static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     for (NSString *label in labels) if ([s containsString:label]) return label;
@@ -78,23 +78,29 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     return [[UINavigationController alloc] initWithRootViewController:panel];
 }
 + (void)append:(NSString *)message {
+    NSString *original=[message copy];
+    if (!original.length) return;
     NSDate *when=NSDate.date;
     dispatch_async(journalQueue(), ^{ @autoreleasepool {
-        NSString *topic=match(message,topics(),@"其他");
-        if ([topic isEqual:@"其他"] && [message containsString:@"气泡"]) topic=@"收取";
-        NSString *state=@"记录";
-        for (NSArray *rule in @[@[@"暂停",@"安全暂停",@"访问受限"],@[@"待确认",@"超时",@"未确认",@"结果未知"],@[@"失败",@"未成功",@"失败",@"异常",@"拒绝",@"错误"],@[@"跳过",@"跳过",@"已完成",@"已达上限"],@[@"成功",@"成功",@"领取完成"]]) {
-            if (match(message,rule,nil)) { state=rule.firstObject; break; }
+        // Store the business text, not a bag of keywords. Time is already in its own column.
+        NSString *detail=[original stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSRange date=[detail rangeOfString:@"^(?:[0-9]{4}[-/][0-9]{2}[-/][0-9]{2} )?[0-9]{2}:[0-9]{2}:[0-9]{2}\\s*\\n" options:NSRegularExpressionSearch];
+        if (date.location==0 && NSMaxRange(date)<detail.length) detail=[detail substringFromIndex:NSMaxRange(date)];
+        if (!detail.length) return;
+        NSString *prefix=[detail componentsSeparatedByString:@"："].firstObject;
+        NSArray *categories=[topics() subarrayWithRange:NSMakeRange(1,topics().count-1)];
+        NSString *topic=match(prefix,categories,nil) ?: match(detail,categories,@"其他");
+        if ([topic isEqual:@"其他"] && [detail containsString:@"气泡"]) topic=@"收取";
+        NSString *state=nil;
+        for (NSString *label in states()) {
+            if ([detail hasPrefix:[NSString stringWithFormat:@"森林寻宝：【%@】",label]]) { state=label; break; }
         }
-        NSString *detail=match(message,@[@"重试已达上限",@"结果未知",@"待确认",@"已达上限",@"身份未确认",@"记录不可用",@"操作异常",@"服务端限流",@"访问受限",@"能量不足",@"今日已浇满",@"未选择好友",@"尚未确认",@"请求超时",@"已达上限",@"已完成",@"重复",@"重试",@"未连接",@"时段外",@"未检测到海洋页面",@"排行榜",@"收取自己",@"好友",@"气泡",@"签到",@"拼图",@"清理",@"喂食",@"启动",@"开启",@"关闭",@"开始",@"结束",@"任务"],@"业务事件");
-        NSMutableArray *parts=[NSMutableArray arrayWithObject:detail];
-        for (NSString *tag in @[@"好友",@"自己",@"清理",@"拼图",@"排行榜",@"奖励",@"收取",@"签到",@"喂食",@"打卡",@"复活",@"任务",@"触发",@"开始",@"重试",@"完成",@"超时",@"已达上限",@"次数",@"能量不足",@"时段外",@"暂停",@"未连接",@"停止"]) {
-            if ([message containsString:tag] && ![detail containsString:tag] && ![topic containsString:tag]) [parts addObject:tag];
+        if (!state) {
+            for (NSArray *rule in @[@[@"暂停",@"安全暂停",@"访问受限"],@[@"需手动",@"手动交互",@"手动完成"],@[@"跳过",@"已达上限"],@[@"待确认",@"超时",@"未确认",@"结果未知",@"已提交",@"正在提交"],@[@"失败",@"未成功",@"异常",@"拒绝",@"错误"],@[@"未完成"],@[@"执行中",@"正在"],@[@"成功",@"领取完成",@"已领取",@"已完成"]]) {
+                if (match(detail,rule,nil)) { state=rule.firstObject; break; }
+            }
         }
-        if (parts.count>1 && [detail isEqual:@"业务事件"]) [parts removeObjectAtIndex:0];
-        detail=[parts componentsJoinedByString:@" · "];
-        NSRange g=[message rangeOfString:@"(?<![0-9])[0-9]{1,5} *g(?![a-zA-Z])" options:NSRegularExpressionSearch];
-        if (g.location!=NSNotFound) detail=[detail stringByAppendingFormat:@" · %@",[message substringWithRange:g]];
+        if (!state) state=@"记录";
         if (!ready() || !sql(@"INSERT INTO events(day,clock,topic,status,detail) VALUES(?,?,?,?,?)",@[stamp(when,@"yyyy-MM-dd"),stamp(when,@"HH:mm:ss"),topic,state,detail])) lostEvents=YES;
     }});
 }
@@ -144,6 +150,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title=@"七天日志";
+    self.tableView.rowHeight=UITableViewAutomaticDimension; self.tableView.estimatedRowHeight=90;
     self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePanel)];
     self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(share)];
     _bar=[UIStackView new]; _bar.distribution=UIStackViewDistributionFillEqually;
@@ -154,7 +161,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     }
     _summary=[UILabel new]; _summary.numberOfLines=0; _summary.font=[UIFont systemFontOfSize:13]; _summary.textAlignment=NSTextAlignmentCenter;
     UIStackView *top=[[UIStackView alloc] initWithArrangedSubviews:@[_bar,_summary]]; top.axis=UILayoutConstraintAxisVertical;
-    top.frame=CGRectMake(0,0,self.view.bounds.size.width,154); top.distribution=UIStackViewDistributionFillEqually;
+    top.frame=CGRectMake(0,0,self.view.bounds.size.width,210); top.distribution=UIStackViewDistributionFill; [_bar.heightAnchor constraintEqualToConstant:50].active=YES;
     self.tableView.tableHeaderView=top;
     UIStackView *bottom=[UIStackView new]; bottom.distribution=UIStackViewDistributionFillEqually; bottom.frame=CGRectMake(0,0,self.view.bounds.size.width,52);
     for (NSString *text in @[@"上一页",@"刷新",@"下一页"]) {
@@ -187,7 +194,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     [self presentViewController:a animated:YES completion:nil];
 }
 - (void)share {
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"导出当前日期与筛选结果（全部页）" message:@"仅含脱敏摘要，状态按日志文字归类，不等同于实际交易结果。" preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"导出当前日期与筛选结果（全部页）" message:@"包含原始业务文字、姓名或任务信息，分享前请检查。历史摘要无法补全。状态为事件分类，不等于任务数。" preferredStyle:UIAlertControllerStyleActionSheet];
     [a addAction:[UIAlertAction actionWithTitle:@"复制" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x){ [self fetch:1]; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"导出 TXT" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x){ [self fetch:2]; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -218,12 +225,12 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
         NSMutableArray *labels=[NSMutableArray array]; NSInteger total=0;
         for (NSArray *pair in counts) { total+=[pair[1] integerValue]; [labels addObject:[pair componentsJoinedByString:@" "]]; }
         NSString *summary=[NSString stringWithFormat:@"%@%ld 条 · 第 %ld/%ld 页\n%@",lostEvents?@"有写入失败 · ":@"",(long)total,(long)page+1,(long)MAX(1,(total+99)/100),[labels componentsJoinedByString:@"  "]];
-        summary=[summary stringByAppendingFormat:@"\n%@",stats];
+        if ([filters[1] isEqual:@"全部功能"] || [filters[1] isEqual:@"浇水"]) summary=[summary stringByAppendingFormat:@"\n%@",stats];
         NSArray *rows=counts ? sql([query stringByAppendingFormat:@" ORDER BY id DESC LIMIT 101 OFFSET %ld",(long)(100*page)],params) : nil;
         NSMutableString *text=nil;
         if (mode && rows) {
-            text=[NSMutableString stringWithFormat:@"%@ · 脱敏事件摘要 · %ld 条%@\n",[filters componentsJoinedByString:@" · "],(long)total,lostEvents?@"（有写入失败）":@""];
-            [text appendFormat:@"%@\n",stats];
+            text=[NSMutableString stringWithFormat:@"%@ · 业务明细（旧记录为摘要） · %ld 条%@\n",[filters componentsJoinedByString:@" · "],(long)total,lostEvents?@"（有写入失败）":@""];
+            if ([filters[1] isEqual:@"全部功能"] || [filters[1] isEqual:@"浇水"]) [text appendFormat:@"%@\n",stats];
             [text insertString:report atIndex:0];
             for (NSInteger offset=0;offset<total;offset+=500) { @autoreleasepool {
                 NSArray *batch=sql([query stringByAppendingFormat:@" ORDER BY id LIMIT 500 OFFSET %ld",(long)offset],params);
@@ -253,6 +260,6 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return MIN(100,_rows.count); }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *cell=[tableView dequeueReusableCellWithIdentifier:@"event"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"event"];
-    NSArray *r=_rows[path.row]; cell.textLabel.text=[NSString stringWithFormat:@"%@   %@ · %@",r[0],r[1],r[2]]; cell.detailTextLabel.text=r[3]; cell.detailTextLabel.numberOfLines=0; return cell;
+    NSArray *r=_rows[path.row]; cell.textLabel.text=[NSString stringWithFormat:@"%@   %@ · %@",r[0],r[1],r[2]]; cell.detailTextLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; cell.detailTextLabel.text=r[3]; cell.detailTextLabel.numberOfLines=0; return cell;
 }
 @end
