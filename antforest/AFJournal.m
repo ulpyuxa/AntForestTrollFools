@@ -1,4 +1,5 @@
 #import "AFJournal.h"
+#import "AntForestManager.h"
 #import <sqlite3.h>
 #import <CommonCrypto/CommonDigest.h>
 
@@ -156,6 +157,43 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
 }
 @end
 
+@interface AFCacheReview : UITableViewController
+@property(nonatomic,copy) void (^lookup)(NSString *);
+@property(nonatomic,copy) NSArray *items;
+@end
+@implementation AFCacheReview
+- (void)viewDidLoad {
+    [super viewDidLoad]; self.title=@"任务缓存";
+    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"核对" style:UIBarButtonItemStylePlain target:self action:@selector(recheck)];
+    self.tableView.rowHeight=UITableViewAutomaticDimension; self.tableView.estimatedRowHeight=84;
+    [self recheck];
+}
+- (void)recheck {
+    self.items=[AntForestManager.sharedInstance afCacheRows]; [self.tableView reloadData];
+    [AFJournal append:[NSString stringWithFormat:@"缓存管理：核对本机当日缓存 %lu 项，未发送请求",(unsigned long)self.items.count]];
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)section {
+    return [NSString stringWithFormat:@"今天 · 本机共享索引 %lu 项（旧记录不区分账号）。核对只读取最近收到的清单，需更新请先返回原活动页面。浇水锁、消耗保护及全局暂停不可清理。",(unsigned long)self.items.count];
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section { return self.items.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *c=[t dequeueReusableCellWithIdentifier:@"review"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"review"];
+    NSDictionary *r=self.items[p.row]; c.textLabel.text=r[@"title"]; c.textLabel.numberOfLines=0; c.detailTextLabel.numberOfLines=0;
+    c.detailTextLabel.text=[NSString stringWithFormat:@"%@ · %@ · %@",r[@"module"],r[@"state"],[r[@"permit"] intValue] ? @"可核对清理" : @"只读"];
+    c.accessoryType=UITableViewCellAccessoryDisclosureIndicator; return c;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)p {
+    [t deselectRowAtIndexPath:p animated:YES]; NSDictionary *r=self.items[p.row];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:r[@"title"] message:r[@"detail"] preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"查看相关日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ self.lookup(r[@"key"]); }]];
+    if ([r[@"permit"] intValue]) [a addAction:[UIAlertAction actionWithTitle:[r[@"permit"] intValue]==1 ? @"清理残留失败标记" : @"清除临时提示" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x){
+        BOOL ok=[AntForestManager.sharedInstance afClearReview:r]; [self recheck];
+        UIAlertController *b=[UIAlertController alertControllerWithTitle:ok ? @"已清理，未重试" : @"状态已变化，未清理" message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [b addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]]; [self presentViewController:b animated:YES completion:nil];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"返回" style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:a animated:YES completion:nil];
+}
+@end
 @implementation AFJournalPanel {
     NSArray *_rows;
     UIStackView *_bar;
@@ -169,6 +207,7 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     self.tableView.rowHeight=UITableViewAutomaticDimension; self.tableView.estimatedRowHeight=90;
     self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePanel)];
     self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(share)];
+    self.navigationItem.rightBarButtonItems=@[self.navigationItem.rightBarButtonItem,[[UIBarButtonItem alloc] initWithTitle:@"缓存" style:UIBarButtonItemStylePlain target:self action:@selector(openCache)]];
     _bar=[UIStackView new]; _bar.distribution=UIStackViewDistributionFillEqually;
     for (NSInteger i=0;i<3;i++) {
         UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem]; button.tag=i;
@@ -186,6 +225,15 @@ static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     }
     self.tableView.tableFooterView=bottom;
     [self fetch:0];
+}
+- (void)openCache {
+    AFCacheReview *v=[AFCacheReview new]; __weak AFJournalPanel *weakPanel=self;
+    v.lookup=^(NSString *key){
+        AFJournalPanel *panel=weakPanel; if (!panel) return;
+        panel->_keyword=[key copy]; panel->_dayIndex=panel->_topic=panel->_state=panel->_page=0; panel->_snapshot=0;
+        [panel.navigationController popViewControllerAnimated:YES]; [panel fetch:0];
+    };
+    [self.navigationController pushViewController:v animated:YES];
 }
 - (void)closePanel { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)page:(UIButton *)b {

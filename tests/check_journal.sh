@@ -89,6 +89,15 @@ with tempfile.TemporaryDirectory() as tmp:
  exe=tmp+'/policy'
  subprocess.run(['cc','-x','c','-','-o',exe],input=policy+'int main(void){for(int n=0;n<32;n++){int expected=!(n&1)?0:(n&4)?2:(n&2)?1:(n&8)?3:(n&16)?4:0;if(afTaskDecision(n&1,n&2,n&4,n&8,n&16)!=expected)return 1;}return 0;}',text=True,check=True);subprocess.run([exe],check=True)
 print('PASS 32 task binding and failure policy cases')
+permit=m[m.index('static int afReviewPermit'):m.index('static NSString *afReviewScope')]
+with tempfile.TemporaryDirectory() as tmp:
+ exe=tmp+'/review'
+ subprocess.run(['cc','-x','c','-','-o',exe],input=permit+'int main(void){for(int n=0;n<128;n++){int expected=(n&81)!=1?0:(n&14)==14?1:(n&38)==32?2:0;if(afReviewPermit(n&1,n&2,n&4,n&8,n&16,n&32,n&64)!=expected)return 1;}return 0;}',text=True,check=True);subprocess.run([exe],check=True)
+review=m[m.index('- (BOOL)afClearReview:'):m.index('static BOOL isSafeRewardTask(',m.index('- (BOOL)afClearReview:'))]
+assert 'containsObject:row' in review and 'afReviewScope(self)' in review
+assert not any(x in review for x in ['saveDailyTaskCache','gVitalityTaskRetryCounts','gDailyTaskExecCounts','gDailyCompletedTasks','afConfirmRestart','safeFlushBridge','AFJournal finish:'])
+assert 'panel->_keyword=[key copy]' in j and 'age<=120' in m
+print('PASS 128 review policy combinations and protected-state checks')
 db=sqlite3.connect(':memory:')
 def sql(prefix):return next(x.split(chr(34))[0] for x in j.split('sql(@"') if x.startswith(prefix))
 db.execute(sql('CREATE TABLE IF NOT EXISTS events'));db.execute(sql('INSERT INTO events'),('d','0','其他','旧','旧日志'));db.execute(sql('ALTER TABLE events'))

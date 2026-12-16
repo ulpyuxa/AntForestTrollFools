@@ -2896,6 +2896,66 @@ static void saveDailyTaskCache(void) {
     [defaults synchronize];
 }
 
+// Local evidence only. Never initiate task traffic from the review screen.
+static NSMutableDictionary *afReview;
+static int afReviewPermit(int verified,int failed,int done,int received,int held,int busy,int paused) {
+    if (!verified || held || paused) return 0;
+    if (failed && done && received) return 1;
+    return busy && !failed && !done ? 2 : 0;
+}
+static NSString *afReviewScope(AntForestManager *manager) {
+    NSString *day=[AFJournal day:0];
+    if (!manager.myUserId.length || ![afVerifiedDay isEqual:day] || ![afVerifiedLogin isEqual:manager.myUserId]) return nil;
+    return [AFJournal keyForAccount:manager.myUserId target:[@"review:" stringByAppendingString:day]];
+}
+static NSMutableDictionary *afReviewMap(NSString *scope) {
+    if (!scope.length) return nil;
+    if (![afReview[@"scope"] isEqual:scope]) afReview=[@{@"scope":scope,@"rows":[NSMutableDictionary dictionary]} mutableCopy];
+    return afReview[@"rows"];
+}
+- (NSArray<NSDictionary *> *)afCacheRows {
+    @synchronized(self) {
+        NSString *scope=afReviewScope(self);
+        NSMutableArray *result=[NSMutableArray array];
+        NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+        BOOL today=[[d stringForKey:@"vitality_task_cache_date"] isEqual:getCurrentDateString()];
+        NSSet *fail=[NSSet setWithArray:today ? ([d arrayForKey:@"vitality_daily_failed"] ?: @[]) : @[]];
+        NSSet *done=[NSSet setWithArray:today ? ([d arrayForKey:@"vitality_daily_completed"] ?: @[]) : @[]];
+        NSMutableSet *keys=[fail mutableCopy]; [keys unionSet:done];
+        NSDictionary *map=afReviewMap(scope);
+        for (NSString *key in map) if (map[key][@"busy"]) [keys addObject:key];
+        for (NSString *key in [keys.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+            NSDictionary *r=map[key], *audit=scope ? afAudit(key,nil) : @{};
+            BOOL failed=[fail containsObject:key], complete=[done containsObject:key];
+            BOOL current=[gDailyTaskDate isEqual:getCurrentDateString()] && [gDailyFailedTasks containsObject:key] && [gDailyCompletedTasks containsObject:key];
+            NSTimeInterval age=r[@"when"] ? -[r[@"when"] timeIntervalSinceNow] : -1;
+            BOOL fresh=age>=0 && age<=120 && [r[@"received"] boolValue] && current;
+            int permit=afReviewPermit(scope.length>0,failed,complete,fresh,[audit[@"hold"] boolValue],r[@"busy"]!=nil,[AntForestManager afSafetyPaused]);
+            NSString *state=failed ? (complete ? @"完成与失败标记并存" : audit[@"policy"] ?: @"旧失败记录") : complete ? @"已完成" : @"临时异常";
+            NSString *why=failed ? (scope ? afWhy(key) : @"身份未确认") : complete ? @"保留完成保护" : r[@"busy"];
+            NSString *detail=[NSString stringWithFormat:@"%@ · %@\n%@\n%@\n%@\n%@",[AFJournal day:0],state,key,why,r[@"info"] ?: @"没有本次运行的清单，请在原页面核实",permit==1 ? @"仅可清理已领取的残留失败标记" : permit==2 ? @"仅可清除临时异常提示" : @"只读，不重置次数或解除保护"];
+            [result addObject:@{@"module":afModule(key),@"title":r[@"title"] ?: audit[@"title"] ?: key,@"key":key,@"state":state,@"detail":detail,@"scope":scope ?: @"",@"permit":@(permit),@"revision":r[@"revision"] ?: @""}];
+        }
+        return result;
+    }
+}
+- (BOOL)afClearReview:(NSDictionary *)row {
+    @synchronized(self) {
+        if (![row[@"permit"] intValue] || ![[self afCacheRows] containsObject:row]) return NO;
+        NSString *key=row[@"key"];
+        NSMutableDictionary *map=afReviewMap(afReviewScope(self));
+        if (!map || ![row[@"scope"] isEqual:afReviewScope(self)]) return NO;
+        if ([row[@"permit"] intValue]==1) {
+            [gDailyFailedTasks removeObject:key];
+            [NSUserDefaults.standardUserDefaults setObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
+        } else {
+            NSMutableDictionary *entry=[map[key] mutableCopy]; [entry removeObjectForKey:@"busy"]; map[key]=entry;
+        }
+        [AFJournal append:[NSString stringWithFormat:@"缓存管理：%@ · %@ · %@，未触发重试",row[@"title"],key,[row[@"permit"] intValue]==1 ? @"清理已领取残留失败标记" : @"清除临时异常提示"]];
+        return YES;
+    }
+}
+
 static BOOL isSafeRewardTask(NSString *taskType, NSString *title) {
     if (!taskType.length) return NO;
     if ([taskType isEqualToString:@"ZHRW_haoyibaomzx_202601"] ||
@@ -7422,7 +7482,13 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 }
                 NSDictionary *audit=boundTask ? afAudit(resolvedKey,@{@"reason":reason}) : nil;
                 [AFJournal append:[NSString stringWithFormat:@"%@：【%@】%@ · %@ · %@",afModule(boundTask ? resolvedKey : opType),status,audit[@"title"] ?: @"",boundTask ? resolvedKey : @"任务未关联，不写入当日失败集合",reason] task:(boundTask ? resolvedKey : nil) account:self.myUserId];
-                if (decision==3) return;
+                if (decision==3) {
+                    if (afBound && resolvedKey.length) @synchronized(self) {
+                        NSMutableDictionary *map=afReviewMap(afReviewScope(self));
+                        map[resolvedKey]=@{@"busy":reason,@"revision":NSUUID.UUID.UUIDString,@"title":audit[@"title"] ?: resolvedKey};
+                    }
+                    return;
+                }
             }
 
             if (!isSuccess && ![resCode isEqualToString:@"400000040"] && resCode.length) {
@@ -7944,6 +8010,14 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 NSString *status=@[@"待确认",@"待领取",@"未完成",@"成功"][afDrawListState(hasPendingAward,isTodoStatus,partial,complete,conflict)];
                 afRow=[@{@"text":[parts componentsJoinedByString:@" · "],@"state":status,@"progress":[progress componentsJoinedByString:@"，"],@"reason":@""} mutableCopy];
                 afDrawRows[identity]=afRow;
+            }
+            if (taskKey.length) @synchronized(self) {
+                NSMutableDictionary *map=afReviewMap(afReviewScope(self));
+                BOOL received=isAllFinished && [taskStatus isEqual:@"RECEIVED"] && !isTodoStatus && !hasPendingAward && isCountLimitReached && !isAccOrParentStat && !isFarmIgnoredScene && [afScene isEqual:sceneCode] && ([baseInfo[@"sceneCode"] isEqual:sceneCode] || [t[@"sceneCode"] isEqual:sceneCode]);
+                NSString *info=[NSString stringWithFormat:@"清单 %@ · %@ · %@",afStamp(),taskStatus ?: @"未知",afRow[@"progress"] ?: @""];
+                NSMutableDictionary *snapshot=[@{@"title":taskTitle.length ? taskTitle : taskType,@"info":info,@"received":@(received),@"when":NSDate.date,@"revision":NSUUID.UUID.UUIDString} mutableCopy];
+                if (!isAllFinished && map[taskKey][@"busy"]) snapshot[@"busy"]=map[taskKey][@"busy"];
+                map[taskKey]=snapshot;
             }
             if (isAllFinished) {
                 @synchronized(self) {

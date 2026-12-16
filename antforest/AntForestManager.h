@@ -17,6 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface AntForestManager : NSObject <WKNavigationDelegate>
 + (BOOL)afSafetyPaused;
+- (NSArray<NSDictionary *> *)afCacheRows;
+- (BOOL)afClearReview:(NSDictionary *)row;
 + (void)afConfirmRestart;
 - (void)afCheckServiceStop:(id)value;
 
