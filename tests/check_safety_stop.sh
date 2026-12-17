@@ -18,3 +18,21 @@ for key in afOceanMonitor afV2Scratch; do
     grep -Fq "setBool:sender.on forKey:@\"$key\"" "$p"
 done
 echo 'Safety source checks passed'
+
+python3 - <<'PY'
+from pathlib import Path
+m=Path('antforest/AntForestManager.m').read_text()
+assert 'afStopEvidence(outer,item,key,msg,hit)' in m
+assert 'afSafetyStop.awaitRestart' in m and 'afWaterMatched=YES' in m
+assert 'if (afSessionStopped ||' in m
+for name in ['checkAndRunManorAutomations','executeManorScriptOnWebView','runManorTasks','signManorDaily','runManorDailyQuizBackground','executeNextVitalityTask']:
+    body=m.split('- (void)'+name,1)[1].split('{',1)[1]
+    assert 'afSafetyPaused' in body[:140], name
+for line in m.splitlines():
+    if ' _doFlushMessageQueue:' in line:
+        assert 'afSafetyPaused' in line
+        assert 'afTraceSend(' in line or 'waterBridge ' in line or 'targetBridge ' in line
+assert '庄园小课堂答题已提交' not in m
+assert '已拦截' in Path('antforest/AFJournal.m').read_text()
+print('PASS safety evidence, restart, queued work and bridge instrumentation')
+PY

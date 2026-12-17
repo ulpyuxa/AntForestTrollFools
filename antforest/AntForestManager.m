@@ -45,6 +45,25 @@ static BOOL waterAwaitingLimit = NO;
 static BOOL waterAwaitingTransfer = NO;
 static NSUInteger waterRequestToken = 0;
 static NSString *afWaterKey, *afWaterDay, *afWaterCallback, *afWaterOwner;
+static BOOL afWaterHanded, afWaterMatched;
+static void afTraceSend(NSString *msg);
+static NSString *afDiagnosticText(id value) {
+    if (![value isKindOfClass:NSString.class] && ![value isKindOfClass:NSNumber.class]) return @"未返回";
+    NSString *t=[value description];
+    if (!t.length) return @"未返回";
+    t=[t stringByReplacingOccurrencesOfString:@"[\\r\\n\\t]+" withString:@" " options:NSRegularExpressionSearch range:NSMakeRange(0,t.length)];
+    t=[t stringByReplacingOccurrencesOfString:@"(?i)https?://[^ ]+|(?:cookie|authorization|password|sessionid|token|sign)\\s*[:=].*" withString:@"[凭据或链接已省略]" options:NSRegularExpressionSearch range:NSMakeRange(0,t.length)];
+    return t.length>240 ? [[t substringWithRange:[t rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,240)]] stringByAppendingString:@"…"] : t;
+}
+static void afBlocked(NSString *where) {
+    @synchronized(AFJournal.class) {
+        static NSMutableSet *seen; if (!seen) seen=[NSMutableSet set];
+        if ([seen containsObject:where]) return;
+        [seen addObject:where];
+        [AFJournal append:[NSString stringWithFormat:@"安全暂停：【已拦截】%@ · 同一入口本进程仅记录一次",where]];
+    }
+}
+
 static NSInteger afWaterSlot;
 static BOOL afWaterClaimed;
 static NSString *afVerifiedLogin, *afVerifiedDay, *afSelfHomeCallback;
@@ -196,6 +215,12 @@ dispatch_queue_t globalSerialQueueTest;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         afm=[[self alloc]init];
+        NSUserDefaults *afStartup=NSUserDefaults.standardUserDefaults;
+        if ([afStartup boolForKey:@"afSafetyStop.v1"]) [AFJournal append:@"安全暂停：【暂停】启动时保留暂停，未恢复自动操作"];
+        else if ([afStartup boolForKey:@"afSafetyStop.awaitRestart"]) {
+            [afStartup setBool:NO forKey:@"afSafetyStop.awaitRestart"];
+            [AFJournal append:@"安全暂停：【记录】用户确认后已重启，解除暂停，自动收取需手动开启"];
+        }
 #if !ENABLE_PROBE_LOGS
         [afm clearProbeLogs];
 #endif
@@ -1008,7 +1033,13 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSString *queue = waterJSONString(@[data]);
     if (!queue.length) { [self waterStopWithReason:@"请求编码失败"]; return; }
     NSString *url = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%3D3194732";
-    if (![AntForestManager afSafetyPaused]) [self.jsBridge _doFlushMessageQueue:queue url:url];
+    id waterBridge=self.jsBridge;
+    if (!waterBridge || [AntForestManager afSafetyPaused]) { afBlocked(@"浇水发送条件不满足"); return; }
+    if (![AntForestManager afSafetyPaused]) {
+        if ([operation hasSuffix:@".transferEnergy"]) afWaterHanded=YES;
+        if (![AntForestManager afSafetyPaused]) [waterBridge _doFlushMessageQueue:queue url:url]; else { afWaterHanded=NO; afBlocked(@"浇水发送"); return; }
+        [AFJournal append:[NSString stringWithFormat:@"浇水：【已提交】%@ · 仅交给页面，不代表已扣除能量",operation]];
+    }
 }
 
 - (void)waterRequestFriendHome {
@@ -1046,7 +1077,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     afWaterSlot = [waterDailyCounts()[waterCurrentUserId] integerValue] + 1;
     NSString *blockReason = [AFJournal reserve:afWaterKey day:afWaterDay slot:afWaterSlot];
     if (blockReason) { [self waterFinishCurrentFriendWithStatus:[@"跳过：" stringByAppendingString:blockReason]]; return; }
-    afWaterClaimed = YES; afWaterCallback = nil;
+    afWaterClaimed = YES; afWaterCallback = nil; afWaterMatched=NO; afWaterHanded=NO;
     NSUInteger requestToken = ++waterRequestToken;
     waterAwaitingLimit = NO;
     waterAwaitingTransfer = YES;
@@ -1075,6 +1106,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
             if (afLateWater.count>=64) [afLateWater removeObjectForKey:afLateWater.allKeys.firstObject];
             afLateWater[afWaterCallback]=@[afWaterKey,afWaterDay,@(afWaterSlot),waterCurrentUserId,afWaterOwner];
         }
+        [AFJournal append:[NSString stringWithFormat:@"浇水：【待确认】4秒超时 · 已交页面=%@ · 回调标识匹配=%@ · 保留防重锁",afWaterHanded ? @"是" : @"否",afWaterMatched ? @"是" : @"否"]];
         [self waterFinishCurrentFriendWithStatus:@"浇水回包超时，结果未知，待确认，今日不补发"];
     });
 }
@@ -1203,14 +1235,19 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         return;
     }
     if (!waterAwaitingTransfer) return;
-    if (!afWaterClaimed || !afWaterCallback.length || ![afWaterCallback isEqual:(args[@"responseId"] ?: args[@"callbackId"])]) return;
+    if (!afWaterClaimed || !afWaterCallback.length || ![afWaterCallback isEqual:rid]) {
+        if (([rid isKindOfClass:NSString.class] && [rid hasPrefix:@"water_"]) || [args[@"operationType"] isEqual:@"alipay.antmember.forest.h5.transferEnergy"]) [AFJournal append:@"浇水：【待确认】回调标识缺失或不匹配，不认定成功"];
+        return;
+    }
+    afWaterMatched=YES;
+    [AFJournal append:[NSString stringWithFormat:@"浇水：【记录】回调已匹配 · 代码 %@ · success %@",afDiagnosticText(resData[@"resultCode"]),afDiagnosticText(resData[@"success"])]];
     NSString *mismatch=afWaterMismatch(self.myUserId);
     if (mismatch) { [self waterStopWithReason:[@"浇水结果待确认，" stringByAppendingString:mismatch]]; return; }
     if (resData[@"bubbles"] || resData[@"wateringBubbles"] || resData[@"friendRanking"] || resData[@"totalDatas"] ||
         resData[@"taskInfoList"] || resData[@"antOceanTaskVOList"] || resData[@"subFarmVO"] || resData[@"farmVO"] ||
         resData[@"seaAreaVOs"] || resData[@"moleInfo"] || resData[@"difficultyInfo"] || resData[@"waterLimit"] ||
         args[@"contactsDicArray"] || (resData[@"resultCode"] == nil && resData[@"success"] == nil)) {
-        return;
+        [AFJournal append:@"浇水：【待确认】匹配回包含其他业务字段或缺少结果字段，未确认"]; return;
     }
     afWaterClaimed=NO;
     NSString *code = waterResponseCode(args);
@@ -1362,6 +1399,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 
 - (void)recordStage:(NSString *)stage {
     if (!stage.length) return;
+    if ([AntForestManager afSafetyPaused] && ![stage hasPrefix:@"安全暂停"]) { afBlocked(@"暂停后常规状态输出（不代表网络提交）"); return; }
     if ([stage hasPrefix:@"诊断 ·"]) {
         NSLog(@"[AntForestPort][Diag] %@", stage);
         return;
@@ -1571,6 +1609,14 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
 
 // Persist across launches. Never resume old asynchronous work in this process.
 static BOOL afSessionStopped = NO;
+static NSString *afStopEvidence(NSDictionary *outer,NSDictionary *item,NSString *field,id text,NSString *rule) {
+    NSDictionary *inner=[outer[@"resData"] isKindOfClass:NSDictionary.class] ? outer[@"resData"] : @{};
+    NSString *op=afDiagnosticText(outer[@"operationType"] ?: inner[@"operationType"] ?: outer[@"methodName"]);
+    NSString *lower=op.lowercaseString;
+    NSString *module=[lower containsString:@"antfarm"] ? @"庄园" : [lower containsString:@"antocean"] ? @"海洋" : [lower containsString:@"forest"] ? @"森林" : [lower containsString:@"antiep"] ? @"奖励" : @"未关联";
+    NSString *code=afDiagnosticText(item[@"resultCode"] ?: item[@"resultStatus"] ?: item[@"error"] ?: outer[@"error"]);
+    return [NSString stringWithFormat:@"%@ · 模块 %@ · 接口 %@ · 来源 %@%@ · 代码 %@ · 提示 %@",rule,module,op,item==outer ? @"" : @"resData.",field,code,afDiagnosticText(text)];
+}
 - (void)afCheckServiceStop:(id)value {
     if (![value isKindOfClass:NSDictionary.class]) return;
     NSDictionary *outer = value;
@@ -1579,7 +1625,7 @@ static BOOL afSessionStopped = NO;
         for (NSString *key in @[@"resultCode", @"resultStatus"]) {
             id code = item[key];
             if ([code isEqual:@"SECURITY_RISK"] || [code isEqual:@"USER_OPERATE_LIMIT"]) {
-                [self afStopForSafety:@"平台明确限制操作"];
+                [self afStopForSafety:afStopEvidence(outer,item,key,item[@"memo"] ?: item[@"resultMsg"] ?: item[@"errorMessage"] ?: item[@"resultDesc"],[NSString stringWithFormat:@"平台明确限制操作 %@",code])];
                 return;
             }
         }
@@ -1587,7 +1633,8 @@ static BOOL afSessionStopped = NO;
             NSString *msg = item[key];
             if (![msg isKindOfClass:NSString.class]) continue;
             if ([msg containsString:@"操作存在异常"] || [msg containsString:@"访问被拒绝"] || [msg containsString:@"操作频繁"] || [msg containsString:@"过于频繁"]) {
-                [self afStopForSafety:@"平台拒绝访问或提示操作异常"];
+                NSString *hit=[msg containsString:@"操作存在异常"] ? @"操作存在异常" : [msg containsString:@"访问被拒绝"] ? @"访问被拒绝" : [msg containsString:@"操作频繁"] ? @"操作频繁" : @"过于频繁";
+                [self afStopForSafety:afStopEvidence(outer,item,key,msg,hit)];
                 return;
             }
         }
@@ -1602,18 +1649,22 @@ static BOOL afSessionStopped = NO;
     @synchronized (AntForestManager.class) {
         afSessionStopped = YES;
         [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"enableAutoCollect"];
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"afSafetyStop.awaitRestart"];
         [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"afSafetyStop.v1"];
+        [AFJournal append:@"安全暂停：【暂停】用户已确认，当前进程仍暂停，等待重启"];
     }
 }
 - (void)afStopForSafety:(NSString *)reason {
     @synchronized (AntForestManager.class) {
-        if ([NSUserDefaults.standardUserDefaults boolForKey:@"afSafetyStop.v1"]) return;
+        if (afSessionStopped || [NSUserDefaults.standardUserDefaults boolForKey:@"afSafetyStop.v1"]) return;
         afSessionStopped = YES;
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         [d setBool:YES forKey:@"afSafetyStop.v1"];
         [d setBool:NO forKey:@"enableAutoCollect"];
         [d setObject:reason forKey:@"afSafetyStop.reason"];
         [d setObject:NSDate.date forKey:@"afSafetyStop.date"];
+        [d setBool:NO forKey:@"afSafetyStop.awaitRestart"];
+        [AFJournal append:[@"安全暂停：【暂停】" stringByAppendingString:reason]];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         self.enableAutoCollect = NO;
@@ -1624,7 +1675,11 @@ static BOOL afSessionStopped = NO;
         [self.scheduledWaterTimer invalidate]; self.scheduledWaterTimer = nil;
         if (sBackgroundPulseTimer) { dispatch_source_cancel(sBackgroundPulseTimer); sBackgroundPulseTimer = nil; }
         [NSObject cancelPreviousPerformRequestsWithTarget:self];
-        [self recordStage:[@"安全暂停：" stringByAppendingString:reason]];
+        if (waterRunning) {
+            ++waterRequestToken; waterRunning=NO;
+            waterAwaitingHome=NO; waterAwaitingLimit=NO; waterAwaitingTransfer=NO;
+            [AFJournal append:afWaterClaimed ? @"浇水：【待确认】安全暂停，保留防重锁，不补发" : @"浇水：【停止】安全暂停，停止后续步骤"];
+        }
     });
 }
 -(void)ensureBackgroundPulseTimer {
@@ -2205,7 +2260,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
     NSString *arg2 = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%3D3194732";
     
     NSString *arg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antisle.monopoly.h5.queryUsingCreatureInfo\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"uniqueId\":\"%@\",\"targetUserId\":\"%@\",\"version\":\"20260623\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uuid, effectiveUid ?: @"", timeStamp, rand];
-    if (![AntForestManager afSafetyPaused]) [self.jsBridge _doFlushMessageQueue:arg url:arg2];
+    if (![AntForestManager afSafetyPaused]) { id afTarget=self.jsBridge; if (afTarget) { [afTarget _doFlushMessageQueue:arg url:arg2]; afTraceSend(arg); } } else afBlocked(@"直接桥接发送");
 }
 
 -(void)collectMonopolyCreatureEnergyWithCode:(NSString *)creatureCode shortDay:(NSString *)shortDay energy:(NSInteger)energy name:(NSString *)name {
@@ -2249,7 +2304,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
     NSString *arg2 = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%3D3194732";
     
     NSString *arg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antisle.monopoly.h5.collectMonopolyCreatureEnergy\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"uniqueId\":\"%@\",\"creatureCode\":\"%@\",\"shortDay\":\"%@\",\"version\":\"20260623\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uuid, code, sDay, timeStamp, rand];
-    if (![AntForestManager afSafetyPaused]) [self.jsBridge _doFlushMessageQueue:arg url:arg2];
+    if (![AntForestManager afSafetyPaused]) { id afTarget=self.jsBridge; if (afTarget) { [afTarget _doFlushMessageQueue:arg url:arg2]; afTraceSend(arg); } } else afBlocked(@"直接桥接发送");
 }
 
 -(void)receiveAnimalEnergyWithPropId:(NSString *)propId propType:(NSString *)propType animalId:(NSString *)animalId energy:(NSInteger)energy name:(NSString *)name isCollected:(BOOL)isCollected {
@@ -2302,7 +2357,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
         NSString *rand = [AntForestManager getNumberRandom:15];
         NSString *arg2 = @"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%3D3194732";
         NSString *argClassic = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antforest.forest.h5.collectAnimalRobEnergy\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"propId\":\"%@\",\"propType\":\"%@\",\"shortDay\":\"%@\",\"version\":\"20240322\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", pId, pType, yesterdayShortDay, timeStamp, rand];
-        if (![AntForestManager afSafetyPaused]) [self.jsBridge _doFlushMessageQueue:argClassic url:arg2];
+        if (![AntForestManager afSafetyPaused]) { id afTarget=self.jsBridge; if (afTarget) { [afTarget _doFlushMessageQueue:argClassic url:arg2]; afTraceSend(argClassic); } } else afBlocked(@"直接桥接发送");
     }
 }
 
@@ -2333,21 +2388,21 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
     return NO;
 }
 
-static void afTraceSend(NSString *msg);
 - (void)safeFlushBridge:(id)bridge message:(NSString *)msg url:(NSString *)url {
-    if ([AntForestManager afSafetyPaused]) return;
-    if (!bridge || !msg.length) return;
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"页面报文发送"); return; }
+    if (!bridge || !msg.length) { [AFJournal append:@"其他：【已拦截】桥接或报文为空，未发送"]; return; }
     void (^doFlush)(void) = ^{
         id targetBridge = bridge;
         NSString *targetUrl = url;
-        if ([AntForestManager afSafetyPaused]) return;
+        if ([AntForestManager afSafetyPaused]) { afBlocked(@"页面报文发送"); return; }
         if ([msg containsString:@"alipay.antocean."] && bridge != [self oceanOnlyBridge]) {
+            [AFJournal append:@"海洋：【已拦截】页面桥接不匹配"];
             return;
         }
         if ([targetBridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
-            if (![AntForestManager afSafetyPaused]) [targetBridge _doFlushMessageQueue:msg url:targetUrl]; else return;
+            if (![AntForestManager afSafetyPaused]) [targetBridge _doFlushMessageQueue:msg url:targetUrl]; else { afBlocked(@"页面报文发送"); return; }
             afTraceSend(msg);
-        }
+        } else [AFJournal append:@"其他：【已拦截】页面不支持发送"];
     };
     if ([NSThread isMainThread]) {
         doFlush();
@@ -2481,7 +2536,7 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     NSString *arg1=[NSString stringWithFormat:@"[{\"handlerName\":\"reportClickTime\",\"data\":{},\"callbackId\":\"reportClickTime_%@.%@\"}]",timeStamp,randNum];
     NSString *arg2 = [NSString stringWithFormat:@"https://render.alipay.com/p/yuyan/180020010001247580/home.html?caprMode=sync&__webview_options__=bc%%3D3194732"];
     if([self jsBridge]) {
-        if (![AntForestManager afSafetyPaused]) [[self jsBridge] _doFlushMessageQueue:arg1 url:arg2];
+        if (![AntForestManager afSafetyPaused]) { id afTarget=[self jsBridge]; if (afTarget) { [afTarget _doFlushMessageQueue:arg1 url:arg2]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
         //FileLog(@"anthook reportClickTime");
     }
 }
@@ -2590,7 +2645,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     id bridge = [self oceanOnlyBridge];
     NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:arg1 url:arg2];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:arg1 url:arg2]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
     }
 }
 
@@ -2610,9 +2665,9 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     id bridge = [self oceanOnlyBridge];
     NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argPage url:arg2];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argPage url:arg2]; afTraceSend(argPage); } } else afBlocked(@"直接桥接发送");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:arg1 url:arg2];
+            if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:arg1 url:arg2]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
         });
     }
 }
@@ -2649,7 +2704,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     NSString *arg2 = [self oceanOnlyUrl];
     if(bridge) {
         [self recordStage:@"请求神奇海洋好友排行榜（检测可清理海域）"];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:arg1 url:arg2];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:arg1 url:arg2]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
     }
 }
 
@@ -2788,16 +2843,20 @@ static void afHold(NSString *key, NSString *title, NSString *policy, NSString *r
     [AFJournal append:[NSString stringWithFormat:@"%@：【%@】%@ · %@ · %@",afModule(key),policy,title ?: key,key,afWhy(key)] task:key account:[AntForestManager sharedInstance].myUserId];
 }
 static void afTraceSend(NSString *msg) {
-    if (![msg containsString:@"taskType"] || ![msg containsString:@"sceneCode"]) return;
+    if (![msg isKindOfClass:NSString.class] || !msg.length || (![msg containsString:@"taskType"] && ![msg containsString:@"antfarm"])) return;
     id packets=[NSJSONSerialization JSONObjectWithData:[msg dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     if (![packets isKindOfClass:NSArray.class]) return;
     for (id p in packets) {
         if (![p isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *data=p[@"data"]; if (![data isKindOfClass:NSDictionary.class]) continue;
-        NSString *op=data[@"operationType"]; if (![op isKindOfClass:NSString.class] || !([op containsString:@"finishTask"] || [op containsString:@"applyTask"] || [op containsString:@"receiveTaskAward"] || [op containsString:@"exchange"])) continue;
+        NSString *op=data[@"operationType"];
+        if ([op isKindOfClass:NSString.class] && [op containsString:@"antfarm"]) [AFJournal append:[NSString stringWithFormat:@"庄园：【已提交】%@ · 仅交给页面，不代表成功",afDiagnosticText(op)]];
+        if (![op isKindOfClass:NSString.class] || !([op containsString:@"finishTask"] || [op containsString:@"applyTask"] || [op containsString:@"receiveTaskAward"] || [op containsString:@"exchange"])) continue;
         NSArray *body=data[@"requestData"]; if (![body isKindOfClass:NSArray.class] || ![body.firstObject isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *v=body.firstObject;
-        if (![v[@"sceneCode"] isKindOfClass:NSString.class] || ![v[@"taskType"] isKindOfClass:NSString.class]) continue;
+        if (![v[@"sceneCode"] isKindOfClass:NSString.class] || ![v[@"taskType"] isKindOfClass:NSString.class]) {
+            [AFJournal append:[NSString stringWithFormat:@"奖励：【待确认】%@ 已交页面但缺少场景或任务标识，不计入关联报文",afDiagnosticText(op)]]; continue;
+        }
         NSString *key=[NSString stringWithFormat:@"%@:%@",v[@"sceneCode"],v[@"taskType"]];
         NSDictionary *r=afAudit(key,@{@"sent":@1});
         [AFJournal append:[NSString stringWithFormat:@"%@：【已提交】%@ · %@ · %@ · 当日报文 %@（非成功次数）",afModule(key),r[@"title"] ?: @"",key,op,r[@"sent"] ?: @"未知"]];
@@ -3823,12 +3882,12 @@ static NSString *afBatchFor(NSString *rid, NSString *batch) {
     NSString *argDraw1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTFOREST_NORMAL_DRAW_TASK\",\"source\":\"ANTFOREST\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
     NSArray *packets1=[NSJSONSerialization JSONObjectWithData:[argDraw1 dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     afBatchFor([packets1.firstObject objectForKey:@"callbackId"],batch);
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argDraw1 url:urlDraw1];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argDraw1 url:urlDraw1]; afTraceSend(argDraw1); } } else afBlocked(@"直接桥接发送");
 
     NSString *argDraw2 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTFOREST_ACTIVITY_DRAW_TASK\",\"source\":\"ANTFOREST\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
     NSArray *packets2=[NSJSONSerialization JSONObjectWithData:[argDraw2 dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     afBatchFor([packets2.firstObject objectForKey:@"callbackId"],batch);
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argDraw2 url:urlDraw2];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argDraw2 url:urlDraw2]; afTraceSend(argDraw2); } } else afBlocked(@"直接桥接发送");
 }
 
 -(void)queryMonopolyTaskList {
@@ -3917,23 +3976,23 @@ static NSString *sOceanQuizCompletedDate = nil;
     NSString *uniqueIdTask = [NSString stringWithFormat:@"%@%@", timeStamp, randTask];
     NSString *argOceanTask = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryTaskList\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"extend\":{},\"fromAct\":\"dynamic_task\",\"sceneCode\":\"ANTOCEAN_TASK\",\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uniqueIdTask, timeStamp, randTask];
     NSLog(@"[AntForestPort] 神奇海洋：正在拉取主任务与拼图列表 (queryTaskList)...");
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOceanTask url:urlOcean];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOceanTask url:urlOcean]; afTraceSend(argOceanTask); } } else afBlocked(@"直接桥接发送");
     
     // 2. ANTOCEAN_AVATAR_TASK (潘多拉海域副本任务)
     NSString *randAvatar = [AntForestManager getNumberRandom:15];
     NSString *uniqueIdAvatar = [NSString stringWithFormat:@"%@%@", timeStamp, randAvatar];
     NSString *argOceanAvatar = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryTaskList\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"fromAct\":\"dynamic_task\",\"sceneCode\":\"ANTOCEAN_AVATAR_TASK\",\"source\":\"seaAreaList\",\"uniqueId\":\"%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uniqueIdAvatar, timeStamp, randAvatar];
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOceanAvatar url:urlOcean];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOceanAvatar url:urlOcean]; afTraceSend(argOceanAvatar); } } else afBlocked(@"直接桥接发送");
     
     // 3. 神奇海洋主页状态 (queryHomePage)
     NSString *randHome = [AntForestManager getNumberRandom:15];
     NSString *uniqueIdHome = [NSString stringWithFormat:@"%@%@", timeStamp, randHome];
     NSString *argOceanHome = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryHomePage\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uniqueIdHome, timeStamp, randHome];
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOceanHome url:urlOcean];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOceanHome url:urlOcean]; afTraceSend(argOceanHome); } } else afBlocked(@"直接桥接发送");
     
     // 4. ANTAIFISH_RESCUE_AND_RESTORE (海洋救助动物任务，如逛一逛惊喜市集等，补充 OpenGreen 任务网关)
     NSString *argOceanRescue = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTAIFISH_RESCUE_AND_RESTORE\",\"source\":\"ANT_OCEAN\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOceanRescue url:urlOcean];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOceanRescue url:urlOcean]; afTraceSend(argOceanRescue); } } else afBlocked(@"直接桥接发送");
     
     // 5. 神奇海洋每日自动答题（错峰 1.2s 触发，避免与前 4 个同毫秒 RPC 并发拥堵）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -5255,25 +5314,25 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
     NSString *reqStr = reqJson ? [[NSString alloc] initWithData:reqJson encoding:NSUTF8StringEncoding] : @"";
     if (reqStr.length) {
         NSString *arg1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.sign\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":%@,\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", reqStr, timeStamp, randNum];
-        if (![AntForestManager afSafetyPaused]) [forestHomeBridge _doFlushMessageQueue:arg1 url:forestUrl];
+        if (![AntForestManager afSafetyPaused]) { if (forestHomeBridge) { [forestHomeBridge _doFlushMessageQueue:arg1 url:forestUrl]; afTraceSend(arg1); } } else afBlocked(@"森林首页发送");
         if (bridge && bridge != forestHomeBridge) {
-            if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:arg1 url:forestUrl];
+            if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:arg1 url:forestUrl]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
         }
     }
     
     // 2. 连续签到与通用签到 RPC（sceneCode: ANTFOREST_LIANXU_SIGN_2025）
     NSString *argLianxu = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.sign\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"source\":\"ANTFOREST\",\"sceneCode\":\"ANTFOREST_LIANXU_SIGN_2025\",\"requestType\":\"rpc\",\"userId\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@_lx\"}]", effectiveUid ?: @"", timeStamp, randNum];
-    if (![AntForestManager afSafetyPaused]) [forestHomeBridge _doFlushMessageQueue:argLianxu url:forestUrl];
+    if (![AntForestManager afSafetyPaused]) { if (forestHomeBridge) { [forestHomeBridge _doFlushMessageQueue:argLianxu url:forestUrl]; afTraceSend(argLianxu); } } else afBlocked(@"森林首页发送");
     if (bridge && bridge != forestHomeBridge) {
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argLianxu url:forestUrl];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argLianxu url:forestUrl]; afTraceSend(argLianxu); } } else afBlocked(@"直接桥接发送");
     }
     
     // 3. 若无 signId，同步发送 queryCommonSign 获取最新签到实体
     if (!effectiveSignId.length) {
         NSString *queryCs = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antforest.forest.h5.queryCommonSign\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"bizType\":\"%@\",\"withEntity\":true}],\"appName\":\"antforest\",\"getResponse\":true},\"callbackId\":\"rpc_%@.%@_qcs\"}]", scene, timeStamp, [AntForestManager getNumberRandom:15]];
-        if (![AntForestManager afSafetyPaused]) [forestHomeBridge _doFlushMessageQueue:queryCs url:forestUrl];
+        if (![AntForestManager afSafetyPaused]) { if (forestHomeBridge) { [forestHomeBridge _doFlushMessageQueue:queryCs url:forestUrl]; afTraceSend(queryCs); } } else afBlocked(@"森林首页发送");
         if (bridge && bridge != forestHomeBridge) {
-            if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:queryCs url:forestUrl];
+            if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:queryCs url:forestUrl]; afTraceSend(queryCs); } } else afBlocked(@"直接桥接发送");
         }
     }
     
@@ -5784,28 +5843,28 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
     
     // 1. 标准 antiep.receiveTaskAward
     NSString *argGreen = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.receiveTaskAward\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"%@\",\"taskType\":\"%@\",\"ignoreLimit\":false,\"requestType\":\"RPC\",\"source\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", scene, taskType, source, timeStamp, randNum];
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argGreen url:url];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argGreen url:url]; afTraceSend(argGreen); } } else afBlocked(@"直接桥接发送");
     if ([scene containsString:@"LEYUAN"] || [scene containsString:@"GAME"] || [scene containsString:@"COMMON"]) {
         NSString *argLeyuanOpenGreen = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.receiveTaskAwardopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"ignoreLimit\":true,\"requestType\":\"RPC\",\"sceneCode\":\"%@\",\"source\":\"ch_appcenter__chsub_9patch\",\"taskType\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", scene, taskType, timeStamp, [AntForestManager getNumberRandom:15]];
         [self safeFlushBridge:bridge message:argLeyuanOpenGreen url:url];
     }
     if (![pureTaskType isEqualToString:taskType]) {
         NSString *argPure = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.receiveTaskAward\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"%@\",\"taskType\":\"%@\",\"ignoreLimit\":false,\"requestType\":\"RPC\",\"source\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", scene, pureTaskType, source, timeStamp, [AntForestManager getNumberRandom:15]];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argPure url:url];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argPure url:url]; afTraceSend(argPure); } } else afBlocked(@"直接桥接发送");
     }
     
     // 2. 农场非主场景同时发送主场景领奖确认
     if (isFarmScene && ![scene isEqualToString:@"ANTFARM_ORCHARD_TASK_V2"]) {
         NSString *argGreenV2 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.receiveTaskAward\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTFARM_ORCHARD_TASK_V2\",\"taskType\":\"%@\",\"ignoreLimit\":false,\"requestType\":\"RPC\",\"source\":\"BABA_FARM\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", taskType, timeStamp, [AntForestManager getNumberRandom:15]];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argGreenV2 url:url];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argGreenV2 url:url]; afTraceSend(argGreenV2); } } else afBlocked(@"直接桥接发送");
     }
     
     // 3. 补充 antieptask.receiveTaskAwardopengreen（全场景支持）
     NSString *argOpenGreen = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.receiveTaskAwardopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"%@\",\"taskType\":\"%@\",\"ignoreLimit\":false,\"requestType\":\"RPC\",\"source\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", scene, taskType, source, timeStamp, [AntForestManager getNumberRandom:15]];
-    if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOpenGreen url:url];
+    if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOpenGreen url:url]; afTraceSend(argOpenGreen); } } else afBlocked(@"直接桥接发送");
     if (![pureTaskType isEqualToString:taskType]) {
         NSString *argOpenPure = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.receiveTaskAwardopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"%@\",\"taskType\":\"%@\",\"ignoreLimit\":false,\"requestType\":\"RPC\",\"source\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", scene, pureTaskType, source, timeStamp, [AntForestManager getNumberRandom:15]];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argOpenPure url:url];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argOpenPure url:url]; afTraceSend(argOpenPure); } } else afBlocked(@"直接桥接发送");
     }
 }
 
@@ -5985,6 +6044,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
 
 - (void)executeNextVitalityTask {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if ([AntForestManager afSafetyPaused]) { afBlocked(@"奖励任务出队"); return; }
         @try {
             if (!isWithinTaskActiveHours()) {
                 // 凌晨 00:00 ~ 07:00 期间：仅允许执行每日签到（action == sign），常规做任务坚决挂起等待早7点
@@ -7629,7 +7689,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
                 if (now - lastErrLogTime > 4.0) {
                     lastErrLogTime = now;
-                    [AFJournal append:@"奖励：【暂停】服务繁忙（3000/999），本次不记为永久失败"];
+                    [AFJournal append:[NSString stringWithFormat:@"奖励：【暂停】服务繁忙 · 接口 %@ · resultCode %@ · 外层错误 %@ · 内层错误 %@ · 提示 %@ · 不记为永久失败",afDiagnosticText(args[@"operationType"] ?: data[@"operationType"]),afDiagnosticText(resCode),afDiagnosticText(args[@"error"]),afDiagnosticText(data[@"error"]),afDiagnosticText(resDesc.length ? resDesc : errMsg)]];
                 }
             }
         } else if ([resCode isEqualToString:@"400000040"] || [resDesc containsString:@"不支持rpc调用"] || [resCode isEqualToString:@"400000001"] || [resDesc containsString:@"任务全局配置不存在"]) {
@@ -8366,6 +8426,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             } else if (isTodoStatus || (rightsTimesLimit > 0 && rightsTimes < rightsTimesLimit) || isMultiIncomplete) {
                 @synchronized(self) {
                     gDailyTaskExecCounts[taskKey] = @([gDailyTaskExecCounts[taskKey] integerValue] + 1);
+                    if (afRow) [AFJournal append:[NSString stringWithFormat:@"森林寻宝：【记录】%@ · %@ · 解析时预排程 %@/%ld · 此前已关联页面报文 %@ · 尚非实际执行",taskTitle,taskKey,gDailyTaskExecCounts[taskKey],(long)maxDailyExecs,afAudit(taskKey,nil)[@"sent"] ?: @0]];
                 }
                 if (requiresTimedBrowse) {
                     // 仅对明确要求倒计时/停留指定时长的任务进行定时停留
@@ -8442,6 +8503,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         @synchronized(self) {
             BOOL isWithinActive = isWithinTaskActiveHours();
             afDidEnqueue=isWithinActive && (newlyParsedTasks.count || accTasks.count);
+            if (!isWithinActive && afDrawOrder.count && newlyParsedTasks.count) [AFJournal append:@"森林寻宝：【跳过】非任务执行时段，已解析但未入队，预排程计数不等于提交"];
             if (newlyParsedTasks.count > 0 && isWithinActive) {
                 BOOL isMainVitality = [newlyParsedTasks.firstObject[@"sceneCode"] isEqualToString:@"ANTFOREST_VITALITY_TASK"];
                 if (isMainVitality && vitalityTaskQueue.count > 0) {
@@ -9065,7 +9127,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         NSString *url = [self effectiveUrlForBridge:bridge] ?: [self effectiveUrlForSceneCode:@"BABA_FARM"];
         
         NSString *arg1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.orchard.manure.collect\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"source\":\"alipayfarm\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, randNum];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:arg1 url:url];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:arg1 url:url]; afTraceSend(arg1); } } else afBlocked(@"直接桥接发送");
     }
 }
 
@@ -9080,6 +9142,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 #pragma mark - 蚂蚁庄园全自动模块
 
 - (void)executeManorScriptOnWebView:(NSString *)js {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · executeManorScriptOnWebView"); return; }
     if (!js.length) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableSet *targets = [NSMutableSet set];
@@ -9144,6 +9207,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)signManorDaily {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · signManorDaily"); return; }
     if (!self.enableAutoManor || isManorRiskRestricted()) return;
     
     NSString *today = getCurrentDateString();
@@ -9163,7 +9227,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         
         // 真实标准庄园签到底层 RPC: com.alipay.antfarm.sign
         NSString *signArg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.sign\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"1.8.2302070202.46\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, randNum];
-        if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:signArg url:url];
+        if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:signArg url:url]; afTraceSend(signArg); } } else afBlocked(@"直接桥接发送");
     }
     
     [self executeManorScriptOnWebView:@"(()=>{try{"
@@ -9213,6 +9277,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)executeClassroomAnswerScript {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · executeClassroomAnswerScript"); return; }
     [self executeManorScriptOnWebView:@"(()=>{try{"
      "const QA_DB=["
      "{k:'退避三舍',a:'九十里'},{k:'烂醉如泥',a:'一种虫子'},{k:'宣笔',a:'宣州'},{k:'秋冻',a:'并不是'},"
@@ -9337,10 +9402,11 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     
     NSString *today = getCurrentDateString();
     [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"lastManorAnswerDate"];
-    [self recordStage:@"蚂蚁庄园：庄园小课堂答题已提交（稳拿 180g 饲料）"];
+    [self recordStage:@"蚂蚁庄园：【待确认】已安排小课堂脚本，答题和奖励未确认"];
 }
 
 - (void)answerManorClassroomQuestion {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · answerManorClassroomQuestion"); return; }
     if (!self.enableAutoManor) return;
     
     NSString *today = getCurrentDateString();
@@ -9369,6 +9435,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)executeManorTaskProcessScript {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · executeManorTaskProcessScript"); return; }
     // 纯静默弹窗关闭兜底：仅关闭全局奖励弹窗（如“开心收下”、“我知道了”、“确认”），严禁触碰任务列表或任何跳转链接
     [self executeManorScriptOnWebView:@"(()=>{try{"
      "function triggerClick(el){if(!el)return;try{el.click();}catch(e){}}"
@@ -9471,6 +9538,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)queryManorFarmTasksWithForce:(BOOL)force {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · queryManorFarmTasksWithForce"); return; }
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoManor || isManorRiskRestricted()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -9666,6 +9734,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)runManorTasks {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · runManorTasks"); return; }
     if (!self.enableAutoManor) return;
     [self queryManorFarmTasks];
     [self executeManorTaskProcessScript];
@@ -10041,6 +10110,7 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)runManorDailyQuizBackground {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · runManorDailyQuizBackground"); return; }
     if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     NSString *today = getCurrentDateString();
     if ([sManorQuizDoneDate isEqualToString:today]) return;
@@ -10056,6 +10126,7 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)runManorKitchenBackground {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · runManorKitchenBackground"); return; }
     if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     NSString *today = getCurrentDateString();
     if ([sManorKitchenDoneDate isEqualToString:today]) return;
@@ -10166,6 +10237,7 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)probeNextManorHireCandidate {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · probeNextManorHireCandidate"); return; }
     if (!self.enableAutoManor || !self.enableManorHire || isManorRiskRestricted() || sManorHireNeededCount <= 0 || !sManorHireCandidateQueue.count) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
@@ -10213,6 +10285,7 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)runManorBackgroundMonitor {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · runManorBackgroundMonitor"); return; }
     if (!self.enableAutoManor || isEnergyPriorityQuietWindow() || isManorRiskRestricted()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
@@ -10312,6 +10385,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)runManorDrawMachineBackground {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · runManorDrawMachineBackground"); return; }
     if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
@@ -10462,6 +10536,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)checkAndRunManorAutomations {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"庄园 · checkAndRunManorAutomations"); return; }
     if (!self.enableAutoManor || isManorRiskRestricted()) return;
     
     static NSTimeInterval lastCheckTime = 0;
@@ -10660,7 +10735,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
                     if (jd) {
                         NSString *argSub = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
                         [self safeFlushBridge:bridge message:argSub url:[self effectiveManorUrlForBridge:bridge]];
-                        [self recordStage:@"蚂蚁庄园：今日庄园小课堂后台答题已提交"];
+                        [self recordStage:@"蚂蚁庄园：【待确认】已安排后台答题，等待结果"];
                     }
                 }
             }
@@ -15197,6 +15272,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
 }
 
 -(void)matchFriendIdAndBubbles:(id)args {
+    if ([AntForestManager afSafetyPaused]) { afBlocked(@"插件响应处理"); return; }
     @try {
         BOOL isTotalRankResponse = NO;
         if ([args isKindOfClass:NSDictionary.class]) {
@@ -15235,7 +15311,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 [self handleForestRiskSignalWithReason:memo isExplicitRisk:isExplicitForestRisk isDayLong:[memo containsString:@"天后再试"]];
             }
             [self afCheckServiceStop:dict];
-            if ([memo containsString:@"操作存在异常"] || [memo containsString:@"频繁"]) [self afStopForSafety:@"平台提示异常或频繁操作"];
+            if ([memo containsString:@"操作存在异常"] || [memo containsString:@"频繁"]) [self afStopForSafety:afStopEvidence(dict,resData ?: dict,@"合并提示",memo,@"异常或频繁操作")];
             if ([AntForestManager afSafetyPaused] || (!isNonForestSubmodule && isExplicitForestRisk)) return;
             NSString *resDesc = [NSString stringWithFormat:@"%@", resData[@"resultDesc"] ?: dict[@"resultDesc"] ?: @""];
             BOOL isOceanSilentResp = [respId containsString:@"af_silent_ocean"];
@@ -15435,7 +15511,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                                 NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
                                 NSString *rn = [AntForestManager getNumberRandom:15];
                                 NSString *argFill = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.fillUserFlag\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@%@\",\"userIdList\":%@}],\"appName\":\"antocean\",\"getResponse\":true},\"callbackId\":\"rpc_af_silent_ocean_flag_%@.%@\"}]", ts, rn, batchJson, ts, rn];
-                                if (![AntForestManager afSafetyPaused]) [bridge _doFlushMessageQueue:argFill url:arg2];
+                                if (![AntForestManager afSafetyPaused]) { if (bridge) { [bridge _doFlushMessageQueue:argFill url:arg2]; afTraceSend(argFill); } } else afBlocked(@"直接桥接发送");
                             });
                         }
                     }

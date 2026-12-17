@@ -69,7 +69,7 @@ static BOOL ready(void) {
     return YES;
 }
 static NSArray *topics(void) { return @[@"全部功能",@"森林寻宝",@"金豆夺宝",@"AI摸鱼",@"绿洲乐园",@"浇水",@"海洋",@"庄园",@"农场",@"物种",@"能量雨",@"安全暂停",@"后台",@"复活",@"奖励",@"巡护",@"收取",@"其他"]; }
-static NSArray *states(void) { return @[@"全部状态",@"已完成",@"已提交",@"停止",@"汇总",@"排队",@"执行中",@"待领取",@"未完成",@"需手动",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
+static NSArray *states(void) { return @[@"全部状态",@"已拦截",@"已完成",@"已提交",@"停止",@"汇总",@"排队",@"执行中",@"待领取",@"未完成",@"需手动",@"成功",@"失败",@"跳过",@"待确认",@"暂停",@"记录"]; }
 // Only fixed labels and an optional gram count are archived, never raw response text.
 static NSString *match(NSString *s, NSArray *labels, NSString *fallback) {
     for (NSString *label in labels) if ([s containsString:label]) return label;
