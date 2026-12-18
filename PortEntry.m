@@ -5,6 +5,7 @@
 #import <math.h>
 
 #import "antforest/AntForestManager.h"
+#import "antforest/StepSimulator.h"
 #import "antforest/AFJournal.h"
 
 static void (*originalViewDidLoad)(id, SEL);
@@ -1111,6 +1112,14 @@ static void installEarnEnergyCollector(id controller) {
 @end
 
 
+@interface AntForestStepSimulatorPanel : UIViewController
+@property (nonatomic, strong) UISwitch *enabledSwitch;
+@property (nonatomic, strong) UITextField *minField;
+@property (nonatomic, strong) UITextField *maxField;
+@property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) UILabel *statusLabel;
+@end
+
 @interface AntForestChangelogPanel : UIViewController
 @end
 
@@ -2163,6 +2172,108 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 @end
 
 
+@implementation AntForestStepSimulatorPanel
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"步数模拟设置";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    [simulator installAvailableHooks];
+    
+    UIView *card = [[UIView alloc] init]; card.backgroundColor = UIColor.systemBackgroundColor; card.layer.cornerRadius = 16; card.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用步数模拟"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.text = @"关闭后立即恢复支付宝读取到的真实步数"; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    self.enabledSwitch = [[UISwitch alloc] init]; self.enabledSwitch.on = simulator.enabled; self.enabledSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.enabledSwitch addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
+    
+    UIView *rangeCard = [[UIView alloc] init]; rangeCard.backgroundColor = UIColor.systemBackgroundColor; rangeCard.layer.cornerRadius = 16; rangeCard.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *rangeTitle = [[UILabel alloc] init]; rangeTitle.text = @"步数范围"; rangeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; rangeTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    self.minField = [self numberFieldWithText:[NSString stringWithFormat:@"%ld", (long)simulator.minStep] placeholder:@"最小值"];
+    self.maxField = [self numberFieldWithText:[NSString stringWithFormat:@"%ld", (long)simulator.maxStep] placeholder:@"最大值"];
+    UILabel *separator = [[UILabel alloc] init]; separator.text = @"至"; separator.textColor = UIColor.secondaryLabelColor; separator.font = [UIFont systemFontOfSize:14]; separator.translatesAutoresizingMaskIntoConstraints = NO;
+    UIStackView *range = [[UIStackView alloc] initWithArrangedSubviews:@[self.minField, separator, self.maxField]]; range.axis = UILayoutConstraintAxisHorizontal; range.spacing = 10; range.alignment = UIStackViewAlignmentCenter; range.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.minField.widthAnchor constraintEqualToConstant:112].active = YES; [self.maxField.widthAnchor constraintEqualToConstant:112].active = YES;
+    
+    UIView *rangeDiv = [[UIView alloc] init]; rangeDiv.backgroundColor = UIColor.systemGray5Color; rangeDiv.translatesAutoresizingMaskIntoConstraints = NO;
+    
+    UILabel *modeTitle = [[UILabel alloc] init]; modeTitle.text = @"生成方式"; modeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; modeTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"日稳定", @"每次随机"]]; self.modeControl.selectedSegmentIndex = simulator.mode; self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *hint = [[UILabel alloc] init]; hint.text = @"日稳定：同一天读数一致；每次随机：每次读取实时变动。"; hint.font = [UIFont systemFontOfSize:12]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.translatesAutoresizingMaskIntoConstraints = NO;
+    
+    UIView *modeDiv = [[UIView alloc] init]; modeDiv.backgroundColor = UIColor.systemGray5Color; modeDiv.translatesAutoresizingMaskIntoConstraints = NO;
+    
+    self.statusLabel = [[UILabel alloc] init]; self.statusLabel.font = [UIFont systemFontOfSize:12]; self.statusLabel.textColor = UIColor.secondaryLabelColor; self.statusLabel.numberOfLines = 0; self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self refreshStatus];
+    
+    UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
+    [save setTitle:@"保存设置" forState:UIControlStateNormal];
+    save.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    save.backgroundColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
+    [save setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    save.layer.cornerRadius = 14;
+    save.layer.masksToBounds = YES;
+    [save addTarget:self action:@selector(save) forControlEvents:UIControlEventTouchUpInside];
+    save.translatesAutoresizingMaskIntoConstraints = NO;
+    
+    [self.view addSubview:card]; [self.view addSubview:rangeCard]; [card addSubview:enabledTitle]; [card addSubview:enabledDetail]; [card addSubview:self.enabledSwitch];
+    [rangeCard addSubview:rangeTitle]; [rangeCard addSubview:range];
+    [rangeCard addSubview:rangeDiv];
+    [rangeCard addSubview:modeTitle]; [rangeCard addSubview:self.modeControl]; [rangeCard addSubview:hint];
+    [rangeCard addSubview:modeDiv];
+    [rangeCard addSubview:self.statusLabel]; [self.view addSubview:save];
+    
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [card.heightAnchor constraintEqualToConstant:70],
+        [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        
+        [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], [rangeCard.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [rangeTitle.topAnchor constraintEqualToAnchor:rangeCard.topAnchor constant:14], [rangeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [range.topAnchor constraintEqualToAnchor:rangeTitle.bottomAnchor constant:10], [range.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
+        
+        [rangeDiv.topAnchor constraintEqualToAnchor:range.bottomAnchor constant:14], [rangeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [rangeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [rangeDiv.heightAnchor constraintEqualToConstant:1],
+        
+        [modeTitle.topAnchor constraintEqualToAnchor:rangeDiv.bottomAnchor constant:14], [modeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
+        [self.modeControl.topAnchor constraintEqualToAnchor:modeTitle.bottomAnchor constant:10], [self.modeControl.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [self.modeControl.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
+        [hint.topAnchor constraintEqualToAnchor:self.modeControl.bottomAnchor constant:8], [hint.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [hint.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
+        
+        [modeDiv.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:12], [modeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [modeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [modeDiv.heightAnchor constraintEqualToConstant:1],
+        
+        [self.statusLabel.topAnchor constraintEqualToAnchor:modeDiv.bottomAnchor constant:10], [self.statusLabel.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [self.statusLabel.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [self.statusLabel.bottomAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:-14],
+        
+        [save.topAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:24], [save.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20], [save.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20], [save.heightAnchor constraintEqualToConstant:48],
+    ]];
+}
+
+- (UITextField *)numberFieldWithText:(NSString *)text placeholder:(NSString *)placeholder {
+    UITextField *field = [[UITextField alloc] init]; field.text = text; field.placeholder = placeholder; field.keyboardType = UIKeyboardTypeNumberPad; field.textAlignment = NSTextAlignmentCenter; field.borderStyle = UITextBorderStyleRoundedRect; field.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightMedium]; field.translatesAutoresizingMaskIntoConstraints = NO; return field;
+}
+
+- (void)refreshStatus { self.statusLabel.text = [NSString stringWithFormat:@"Hook 状态：%@", AFStepSimulator.shared.hookStatusText]; }
+- (void)close { [self.navigationController popViewControllerAnimated:YES]; }
+- (void)toggleEnabled:(UISwitch *)sender {
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    [simulator updateEnabled:sender.on minStep:simulator.minStep maxStep:simulator.maxStep mode:simulator.mode];
+    [self refreshStatus];
+}
+- (void)save {
+    NSInteger minStep = self.minField.text.integerValue;
+    NSInteger maxStep = self.maxField.text.integerValue;
+    if (minStep < 1 || maxStep < minStep || maxStep > 1000000) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"范围无效" message:@"请输入 1 至 1,000,000 之间、且最大值不小于最小值的步数范围。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    [simulator updateEnabled:simulator.enabled minStep:minStep maxStep:maxStep mode:(AFStepSimulatorMode)self.modeControl.selectedSegmentIndex];
+    [self refreshStatus];
+    UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:@"保存成功" message:@"步数模拟配置已生效" preferredStyle:UIAlertControllerStyleAlert];
+    [okAlert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:okAlert animated:YES completion:nil];
+}
+
+@end
+
 @implementation AntForestChangelogPanel
 
 - (void)viewDidLoad {
@@ -2196,7 +2307,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.2-fix5";
+    verTitle.text = @"AntForestPort v3.3.2-fix6";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2454,8 +2565,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self updateRiskCooldownButtonAppearance];
     
     UIButton *schedule = [self settingsButtonWithTitle:@"定时收取设置" detail:@"管理每日固定收取时刻" icon:@"calendar" action:@selector(showSchedule)];
-    UIButton *step = [self settingsButtonWithTitle:@"运动步数" detail:@"仅使用系统真实数据" icon:@"figure.walk" action:nil];
-    step.enabled = NO;
+    UIButton *step = [self settingsButtonWithTitle:@"步数模拟设置" detail:@"独立配置支付宝可见步数" icon:@"figure.walk" action:@selector(showStepSimulator)];
     UIButton *water = [self settingsButtonWithTitle:@"好友浇水设置" detail:@"选择好友、克数与定时任务" icon:@"drop.fill" action:@selector(showWater)];
     NSUInteger rainGrantCount = AntForestManager.sharedInstance.energyRainGrantFriends.count;
     NSString *rainGrantDetail = [NSString stringWithFormat:@"已选 %lu 位好友；森林首页后台满分收能量雨，仅向已选好友赠送以获第 2 场（未选不送）", (unsigned long)rainGrantCount];
@@ -2604,6 +2714,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         }
     }
 }
+- (void)showStepSimulator { [self.navigationController pushViewController:[[AntForestStepSimulatorPanel alloc] init] animated:YES]; }
 - (void)showSchedule { [self.navigationController pushViewController:[[AntForestSchedulePanel alloc] init] animated:YES]; }
 - (void)showWater { [self.navigationController pushViewController:[[AntForestWaterPanel alloc] init] animated:YES]; }
 - (void)showRainGrant { [self.navigationController pushViewController:[[AntForestRainGrantPanel alloc] init] animated:YES]; }
@@ -2900,11 +3011,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.2-fix5 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix6 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #elif ENABLE_PROBE_LOGS
-    [versionButton setTitle:@"当前版本：v3.3.2-fix5 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix6 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.2-fix5 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix6 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3196,7 +3307,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 - (void)openJournal:(UIButton *)sender {
     AntForestManager *m=AntForestManager.sharedInstance;
-    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix5\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关"];
+    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix6\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@，步数模拟=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关",AFStepSimulator.shared.enabled?@"开":@"关"];
     [self presentViewController:[AFJournal viewerWithHeader:header] animated:YES completion:nil];
 }
 
@@ -3551,6 +3662,7 @@ static void portViewDidLoad(id self, SEL _cmd) {
 
 static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     originalViewDidAppear(self, _cmd, animated);
+    [[AFStepSimulator shared] installAvailableHooks];
     NSURL *url = urlFromController(self);
     
     // 静默外链任务（如淘宝签到星链唤端中间页）：在真实端内容器全透明静默加载，并在完成鉴权归因后自动无感关闭
@@ -4636,7 +4748,10 @@ static void installHooks(void) {
         initializeManager();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
             shouldRevealLeafOnNextForestAppearance = YES;
+            [[AFStepSimulator shared] installAvailableHooks];
         }];
+        [[AFStepSimulator shared] installAvailableHooks];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [[AFStepSimulator shared] installAvailableHooks]; });
         Class webController = NSClassFromString(@"H5WebViewController");
         if (webController) {
             class_addMethod(webController, @selector(antforestHandlePan:), (IMP)handleButtonPan, "v@:@");
