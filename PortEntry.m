@@ -695,7 +695,7 @@ static void installEnergyRainCollector(id controller) {
     "})()";
     
     void (*runJavaScript)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
-    if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
+    runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
         NSLog(@"[AntForestRain] collector: %@%@", result ?: @"", error ? [NSString stringWithFormat:@" error=%@", error] : @"");
 #if ENABLE_RAIN_CANVAS_PROBE
         [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🌧 能量雨脚本状态：%@", result ?: (error.localizedDescription ?: @"nil")]];
@@ -763,7 +763,7 @@ static void installEnergyRainCollector(id controller) {
         "}"
         "return 'probe_ok';"
     "})()";
-    if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, probeScript, ^(id res, NSError *err) {
+    runJavaScript(webView, evaluate, probeScript, ^(id res, NSError *err) {
         [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🌧 画布探针安装：%@", res ?: (err.localizedDescription ?: @"nil")]];
     });
     static const void *rainProbePollKey = &rainProbePollKey;
@@ -774,7 +774,7 @@ static void installEnergyRainCollector(id controller) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 id wv = weakWV;
                 if (!wv) return;
-                if (![AntForestManager afSafetyPaused]) runJavaScript(wv, evaluate, @"window.__afRainProbeFlush?window.__afRainProbeFlush():'no_probe'", ^(id res, NSError *err) {
+                runJavaScript(wv, evaluate, @"window.__afRainProbeFlush?window.__afRainProbeFlush():'no_probe'", ^(id res, NSError *err) {
                     if ([res isKindOfClass:NSString.class] && ![(NSString *)res isEqualToString:@"no_probe"]) {
                         [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🌧 画布帧[%ds]：%@", sec, res]];
                     }
@@ -785,7 +785,7 @@ static void installEnergyRainCollector(id controller) {
 #endif
 #if ENABLE_PROBE_LOGS
     NSString *domProbe = @"(()=>{try{return JSON.stringify({href:location.href,ready:document.readyState,title:document.title,canvases:document.querySelectorAll('canvas').length,webgl:!!window.WebGLRenderingContext,webgl2:!!window.WebGL2RenderingContext,bodyText:(document.body&&document.body.innerText||'').slice(0,120)})}catch(e){return 'probe_err:'+e}})()";
-    if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, domProbe, ^(id result, NSError *error) {
+    runJavaScript(webView, evaluate, domProbe, ^(id result, NSError *error) {
         [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[RAIN-DOM] %@ err=%@", result ?: @"nil", error ? error.localizedDescription : @"none"]];
     });
 #endif
@@ -879,7 +879,7 @@ static void dismissFriendAnimalPopup(id controller) {
         "return 'no_close_btn';"
         "})();";
         void (*runJavaScript)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
-        if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, js, ^(id result, NSError *error) {});
+        runJavaScript(webView, evaluate, js, ^(id result, NSError *error) {});
     }
 }
 
@@ -1059,7 +1059,7 @@ static void installMonopolyAutoPilot(id controller) {
     "return'monopoly-autopilot-installed';})()";
     
     void (*runJavaScript)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
-    if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
+    runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
         NSLog(@"[AntForestPatrol] monopoly hook result: %@ error: %@", result, error);
     });
 }
@@ -1082,7 +1082,7 @@ static void installEarnEnergyCollector(id controller) {
     if (![webView respondsToSelector:evaluate]) return;
     NSString *script = @"(()=>{if(window.__antForestEarnCollectorInstalled)return 'installed';window.__antForestEarnCollectorInstalled=1;function initEarn(){const c=document.getElementById('J_treeCanvas')||document.querySelector('canvas');if(!c)return false;const p={active:true,hits:[]};window.__antForestEarnCollector=p;const tap=r=>{if(!p.active)return;const now=Date.now(),x=r.x+r.w/2,y=r.y+r.h/2,old=p.hits.find(q=>Math.abs(q.x-x)<55&&Math.abs(q.y-y)<80&&now-q.t<850);if(old)return;p.hits=p.hits.filter(q=>now-q.t<850);p.hits.push({x,y,t:now});const b=c.getBoundingClientRect(),cx=b.left+x*b.width/c.width,cy=b.top+y*b.height/c.height,t={identifier:now%1000000,target:c,clientX:cx,clientY:cy,pageX:cx,pageY:cy,screenX:cx,screenY:cy};try{const q=new Touch(t);c.dispatchEvent(new TouchEvent('touchstart',{bubbles:true,cancelable:true,touches:[q],targetTouches:[q],changedTouches:[q]}));setTimeout(()=>c.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,touches:[],targetTouches:[],changedTouches:[q]})),12)}catch(_){}};const rect=d=>{try{if(!d||d.byteLength!==192)return null;const f=new Float32Array(d.buffer||d,d.byteOffset||0,24),xs=[f[0],f[6],f[12],f[18]],ys=[f[1],f[7],f[13],f[19]];if(!xs.every(Number.isFinite)||!ys.every(Number.isFinite))return null;const x=Math.min(...xs),y=Math.min(...ys),w=Math.max(...xs)-x,h=Math.max(...ys)-y;return w>=70&&w<=130&&h>=70&&h<=130?{x,y,w,h}:null}catch(_){return null}};const b=window.AlipayJSBridge;if(b&&b.call&&!b.__afEarnCollector){b.__afEarnCollector=1;const f=b.call;b.call=function(handler,data){if(/settlementWhackMole/.test(String(data&&data.operationType||'')))p.active=false;return f.apply(this,arguments)}}const hook=P=>{if(!P||P.__afEarnCollector)return;P.__afEarnCollector=1;const f=P.bufferSubData;if(f)P.bufferSubData=function(target,offset,data,...a){const r=this.canvas===c&&rect(data);if(r)tap(r);return f.call(this,target,offset,data,...a)}};hook(window.WebGLRenderingContext&&WebGLRenderingContext.prototype);hook(window.WebGL2RenderingContext&&WebGL2RenderingContext.prototype);return true}if(!initEarn()){const timer=setInterval(()=>{if(initEarn())clearInterval(timer)},300)}return 'installed'})()";
     void (*runJavaScript)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
-    if (![AntForestManager afSafetyPaused]) runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
+    runJavaScript(webView, evaluate, script, ^(id result, NSError *error) {
         if (error || ![result isEqual:@"installed"]) {
             objc_setAssociatedObject(controller, collectorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ installEarnEnergyCollector(controller); });
@@ -2307,7 +2307,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.2-fix6";
+    verTitle.text = @"AntForestPort v3.3.2-fix7";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2888,13 +2888,13 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     autoText.axis = UILayoutConstraintAxisVertical;
     autoText.spacing = 3;
     UISwitch *autoSwitch = [[UISwitch alloc] init];
-    autoSwitch.on = ![AntForestManager afSafetyPaused] && ((AntForestManager *)[AntForestManager sharedInstance]).enableAutoCollect;
+    autoSwitch.on = ((AntForestManager *)[AntForestManager sharedInstance]).enableAutoCollect;
     [autoSwitch addTarget:self action:@selector(toggleAutoCollect:) forControlEvents:UIControlEventValueChanged];
     UIStackView *autoLeading = [[UIStackView alloc] initWithArrangedSubviews:@[autoIcon, autoText]];
     autoLeading.spacing = 10;
     autoLeading.alignment = UIStackViewAlignmentCenter;
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.text = [AntForestManager afSafetyPaused] ? @"安全暂停" : autoSwitch.on ? @"运行中" : @"已关闭";
+    self.statusLabel.text = autoSwitch.on ? @"运行中" : @"已关闭";
     self.statusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
     UIStackView *autoTrailing = [[UIStackView alloc] initWithArrangedSubviews:@[autoSwitch, self.statusLabel]];
@@ -3011,11 +3011,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.2-fix6 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix7 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #elif ENABLE_PROBE_LOGS
-    [versionButton setTitle:@"当前版本：v3.3.2-fix6 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix7 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.2-fix6 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.2-fix7 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3172,18 +3172,6 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 
 - (void)toggleAutoCollect:(UISwitch *)sender {
-    if ([AntForestManager afSafetyPaused]) {
-        sender.on = NO;
-        self.statusLabel.text = @"安全暂停";
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"自动任务已暂停" message:@"平台曾提示操作异常或访问受限。请先在官方页面核实。确认后本次运行仍保持暂停，完全退出并重启后才解除暂停，自动收取需另行开启。" preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"保持暂停" style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"确认下次启动解除" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            [AntForestManager afConfirmRestart];
-            self.statusLabel.text = @"待重启";
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
     AntForestManager *manager = [AntForestManager sharedInstance];
     manager.enableAutoCollect = sender.on;
     self.statusLabel.text = sender.on ? @"运行中" : @"已关闭";
@@ -3307,7 +3295,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 - (void)openJournal:(UIButton *)sender {
     AntForestManager *m=AntForestManager.sharedInstance;
-    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix6\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@，步数模拟=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关",AFStepSimulator.shared.enabled?@"开":@"关"];
+    NSString *header=[NSString stringWithFormat:@"AntForestPort-Ocean 收取日志 · v3.3.2-fix7\n打开归档时配置：自动收取=%@，神奇海洋=%@，蚂蚁庄园=%@，后台循环=%@，步数模拟=%@\n",m.enableAutoCollect?@"开":@"关",m.enableCleanOcean?@"开":@"关",m.enableAutoManor?@"开":@"关",m.enableBackgroundLoop?@"开":@"关",AFStepSimulator.shared.enabled?@"开":@"关"];
     [self presentViewController:[AFJournal viewerWithHeader:header] animated:YES completion:nil];
 }
 
@@ -3733,13 +3721,13 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
                         "if(!install()){const t=setInterval(()=>{if(install())clearInterval(t);},300);setTimeout(()=>clearInterval(t),15000);}"
                         "return 'ok';"
                     "})()";
-                    if (![AntForestManager afSafetyPaused]) ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, evalSel, hookJs, nil);
+                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, evalSel, hookJs, nil);
                     __weak id weakWV = wv;
                     [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
                         id strongWV = weakWV;
                         if (!strongWV) { [timer invalidate]; return; }
                         NSString *flushJs = @"(()=>{if(!window.__afRpcReqs||!window.__afRpcReqs.length)return '';const a=window.__afRpcReqs.splice(0,20);return JSON.stringify(a);})()";
-                        if (![AntForestManager afSafetyPaused]) ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(strongWV, evalSel, flushJs, ^(id res, NSError *err) {
+                        ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(strongWV, evalSel, flushJs, ^(id res, NSError *err) {
                             if (![res isKindOfClass:NSString.class] || ![(NSString *)res length]) return;
                             NSData *d = [(NSString *)res dataUsingEncoding:NSUTF8StringEncoding];
                             NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
@@ -4118,10 +4106,6 @@ static BOOL hookRPCProbeMethod(Class cls) {
 static NSString *gLastRpcOperationType = nil;
 static void (*originalDoFlushMessageQueue)(id, SEL, id, id);
 static void portDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
-    if ([AntForestManager afSafetyPaused]) {
-        if (originalDoFlushMessageQueue) originalDoFlushMessageQueue(self, _cmd, msg, url);
-        return;
-    }
     @try {
         NSString *urlStr = [url isKindOfClass:NSString.class] ? url : ([url respondsToSelector:@selector(absoluteString)] ? [url absoluteString] : @"");
         NSString *msgStr = nil;
@@ -4362,10 +4346,6 @@ static id portDTRpcExecuteOp(id self, SEL _cmd, id op) {
 #endif
 
 static id portTransformResponseData(id self, SEL _cmd, id value) {
-    [[AntForestManager sharedInstance] afCheckServiceStop:value];
-    if ([AntForestManager afSafetyPaused]) {
-        return originalTransformResponseData ? originalTransformResponseData(self, _cmd, value) : value;
-    }
     id controller = forestControllerForBridge(self);
     AntForestManager *manager = [AntForestManager sharedInstance];
     NSURL *ctrlUrl = [controller respondsToSelector:@selector(url)] ? [controller url] : nil;
