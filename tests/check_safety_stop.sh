@@ -25,12 +25,12 @@ assert 'boolForKey:@"afSafetyStop.' not in m+p
 assert 'forKey:@"afSafetyStop.' not in m+p
 assert 'if (isExplicitForestRisk) return;' in m
 assert 'isForestFriendRestricted() || isManorRiskRestricted()' in m
-# Whitespace-insensitive hashes of the official v3.3.2 methods. No Git history
+# Whitespace-insensitive hashes of the official v3.3.3 methods. No Git history
 # dependency: these checks also work in Actions shallow checkouts.
 expected={
 '- (void)handleForestRiskSignalWithReason:':'535afe4c2df419ca8946360ec13dd023e991ecdeffefeafcf3a4bbf37ed9336f',
 '- (NSString *)forestRiskCooldownStatusText':'743158e5a95bceaba8cb4126a5cdfd73b718fedf11e7d1dc1fe366c0e443df0f',
-'- (void)clearForestRiskCooldownManually':'1ab4e2afd17bac05aa3951060abd08b92437dc1761eeed1a9476753998a7dce8',
+'- (void)clearForestRiskCooldownManually':'d2568e39dd2dcb34d23ea6aabfea98220dde74206a19e7d0bbc7b4457782da04',
 '- (void)triggerManorRiskCooldownWithReason:':'46de53d7467311513a9c732b5c505648111d69d6885efdce1ef97e84dada636b',
 '- (BOOL)isForestRiskCooldownActive':'28c3839a27a3f7cfc9de06e200e8ec1a0f1f251399bc2b9756ecf1b1d21af758',
 '- (NSTimeInterval)forestRiskCooldownUntil':'5ff4e8ce1c35c0bbcbe7d6e8ac2bd21be97ac52e82665956a6705ff3a0f82e75',
@@ -55,5 +55,25 @@ s=Path('antforest/StepSimulator.m').read_text()
 for api in ['APStepInfo','CMPedometerData','HKStatistics']:
     assert 'NSClassFromString(@"'+api+'")' in s
 assert 'if (!self.enabled ||' in s and 'AFStepSimulatorModeRandomOnRead' in s
+# v3.3.3 merge regressions: retain upstream decoupling and delayed draw lists
+# together with custom identity checks, batch diagnostics and background range.
+start=m.index('- (void)afQueryLotteryFrom:')
+draw=m[start:m.index('\n-(void)queryMonopolyTaskList',start)]
+assert 'BOOL force = [source isEqualToString:@"主动刷新"] || [source isEqualToString:@"页面进入"]' in draw
+assert 'if (force && !vitalityTaskRunning && !sSerialRoutineRunning)' in draw
+assert 'dispatch_block_t sendLotteryLists' in draw and 'if (needEnterFirst)' in draw
+assert 'dispatch_get_main_queue(), sendLotteryLists)' in draw
+assert draw.count('afBatchFor([packets') == 2
+assert m.count('static NSString *sNormalDrawActivityId = nil;') == 1
+assert m.count('static NSString *sActivityDrawActivityId = nil;') == 1
+assert 'if (afWaitingIdentity) return;' in m
+assert 'return self.enableAutoCollect || self.enableSelfCollect || [self hasAnyTaskModuleEnabled];' in m
+assert 'if ([manager hasAnyAutomationEnabled] && manager.enableBackgroundLoop)' in p
+assert 'manager.enableBackgroundLoopTimeRange = rangeSwitch.on;' in p
+assert 'if (![self isWithinBackgroundLoopTimeRange])' in m
+assert 'if (!isNonForestSubmodule && (isExplicitForestRisk || isTransientBusy))' in m
+assert 'sManorLastChickenSleeping = isSleeping;' in m
+assert 'sManorFeedBackoffUntil = nowRej + 900.0;' in m
 print('PASS no custom global latch; 7 upstream cooldown methods unchanged; journal, isolation and steps retained')
+print('PASS v3.3.3 draw delay/batches, scoped refresh, automation decoupling, range and manor backoff')
 PY
